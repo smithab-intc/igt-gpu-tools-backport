@@ -1,0 +1,2501 @@
+// SPDX-License-Identifier: MIT
+/*
+ * Copyright © 2023 Intel Corporation
+ */
+
+/**
+ * TEST: Tests for eudebug online functionality
+ * Category: Core
+ * Mega feature: EUdebug
+ * Sub-category: EUdebug online
+ * Functionality: eu kernel debug
+ * Test category: functionality test
+ */
+#include <poll.h>
+#include <sys/ioctl.h>
+
+#include "xe/xe_eudebug.h"
+#include "xe/xe_gt.h"
+#include "xe/xe_ioctl.h"
+#include "xe/xe_query.h"
+#include "xe/xe_util.h"
+#include "igt.h"
+#include "igt_sysfs.h"
+#include "igt_syncobj.h"
+#include "intel_pat.h"
+#include "intel_mocs.h"
+#include "gpgpu_shader.h"
+#include <poll.h>
+#include <sys/wait.h>
+
+#define SHADER_NOP			0
+#define SHADER_BREAKPOINT		BIT(0)
+#define SHADER_LOOP			BIT(1)
+#define SHADER_SINGLE_STEP		BIT(2)
+#define SIP_SINGLE_STEP			BIT(3)
+#define DISABLE_DEBUG_MODE		BIT(4)
+#define SHADER_N_NOOP_BREAKPOINT	BIT(5)
+#define SHADER_CACHING_SRAM		BIT(6)
+#define SHADER_CACHING_VRAM		BIT(7)
+#define SHADER_MIN_THREADS		BIT(8)
+#define DO_NOT_EXPECT_CANARIES		BIT(9)
+#define BB_IN_SRAM			BIT(10)
+#define BB_IN_VRAM			BIT(11)
+#define TARGET_IN_SRAM			BIT(12)
+#define TARGET_IN_VRAM			BIT(13)
+#define SHADER_PAGEFAULT_READ		BIT(15)
+#define SHADER_PAGEFAULT_WRITE		BIT(16)
+#define FAULTABLE_VM			BIT(19)
+#define TRIGGER_UFENCE_SET_BREAKPOINT	BIT(24)
+#define TRIGGER_RESUME_SINGLE_WALK	BIT(25)
+#define TRIGGER_RESUME_PARALLEL_WALK	BIT(26)
+#define TRIGGER_RECONNECT		BIT(27)
+#define TRIGGER_RESUME_SET_BP		BIT(28)
+#define TRIGGER_RESUME_DELAYED		BIT(29)
+#define TRIGGER_RESUME_DSS		BIT(30)
+#define TRIGGER_RESUME_ONE		BIT(31)
+#define PAGEFAULT_STRESS_TEST		BIT(38)
+#define SHADER_PAGEFAULT_ONE_OF_MANY	BIT(39)
+#define SHADER_PAGEFAULT_STORM		BIT(40)
+#define CPU_ADDR_MIRROR_VM		BIT(41)
+#define LOOP_END_STEERING		BIT(42)
+
+#define SHADER_PAGEFAULT	(SHADER_PAGEFAULT_READ | SHADER_PAGEFAULT_WRITE |\
+				 SHADER_PAGEFAULT_ONE_OF_MANY | SHADER_PAGEFAULT_STORM)
+#define BB_REGION_BITMASK	(BB_IN_SRAM | BB_IN_VRAM)
+#define TARGET_REGION_BITMASK	(TARGET_IN_SRAM | TARGET_IN_VRAM)
+
+#define DEBUGGER_REATTACHED	1
+
+#define SHADER_LOOP_N		3
+#define SINGLE_STEP_COUNT	16
+#define STEERING_SINGLE_STEP	0
+#define STEERING_CONTINUE	0x00c0ffee
+#define STEERING_END_LOOP	0xdeadca11
+
+#define CACHING_INIT_VALUE	0xcafe0000
+#define CACHING_POISON_VALUE	0xcafedead
+#define CACHING_VALUE(n)	(CACHING_INIT_VALUE + (n))
+
+#define SIGTERM_COUNT		50
+
+#define PAGEFAULT_STRESS_WAVES	40
+
+#define SHADER_CANARY	0x01010101
+#define SIP_CANARY	0x02020202
+#define BAD_CANARY	0xf1f1f1f
+#define BAD_OFFSET	(0x12345678ull << 12)
+
+/*
+ * Per-thread accounting for the read and write pagefault tests. With
+ * thread groups, many threads share one canary slot, so each thread
+ * instead takes a ticket from a counter placed after the steering row and
+ * records its progress under that ticket, and sip counts its entries.
+ * The session check compares these with the pagefault events.
+ */
+#define PF_AREA_TICKETS		0	/* dword: tickets taken */
+#define PF_AREA_SIP_ENTRIES	1	/* dword: sip entries */
+#define PF_AREA_RECORDS		64	/* byte offset of the per-thread records */
+#define PF_RECORD_SHIFT		4
+#define PF_RECORD_SIZE		(1 << PF_RECORD_SHIFT)
+#define PF_STAGE_STARTED	0x5747
+#define PF_STAGE_DONE		0xd04e
+
+#define WALKER_X_DIM		4
+#define WALKER_ALIGNMENT	16
+#define SIMD_SIZE		16
+
+#define STARTUP_TIMEOUT_MS	3000
+/*
+ * How long the steering end variants of interrupt-other let a loop hold the
+ * setup of the debugee before ending it. The whole subtest takes 0.4s when
+ * nothing is held, and a held setup is to be released well ahead of the job
+ * timeout, which has otherwise taken the device down on BMG.
+ */
+#define HELD_TIMEOUT_MS		1000
+#define WORKLOAD_DELAY_US	(5000 * 1000)
+
+#define PAGE_SIZE 4096
+
+#define XE_EUDEBUG_DEFAULT_CACHING_TIMEOUT_SEC  60ULL
+
+struct dim_t {
+	uint32_t x;
+	uint32_t y;
+	uint32_t alignment;
+};
+
+struct online_debug_data {
+	pthread_mutex_t mutex;
+	/* client in */
+	int drm_fd;
+	struct drm_xe_engine_class_instance hwe;
+	uint64_t flags;
+	int thread_count;
+	uint32_t num_threads_in_tg;
+	uint32_t gfx_ver;
+	/* client out */
+	int thread_hit_count;
+	/* debugger internals */
+	uint64_t exec_queue_handle;
+	uint64_t lrc_handle;
+	uint64_t target_offset;
+	size_t target_size;
+	uint64_t bb_offset;
+	size_t bb_size;
+	int vm_fd;
+	uint32_t kernel_offset;
+	uint32_t first_aip;
+	uint32_t aip_step;
+	uint64_t *aips_offset_table;
+	uint32_t steps_done;
+	uint32_t instruction_count;
+	uint8_t *single_step_bitmask;
+	int stepped_threads_count;
+	struct timespec exception_arrived;
+	struct timespec resumed;
+	uint64_t last_eu_control_seqno;
+	bool exec_queue_banned;
+	struct drm_xe_eudebug_event *exception_event;
+	uint32_t pf_thread_number;
+	uint32_t threads_in_sip;
+	int num_threads_per_eu;
+	int max_subslices_per_slice;
+	struct dim_t w_dim;
+	uint32_t pagefault_address_step; /* 4GB at most. */
+	bool acked;
+	int debugger_detach_count;
+	/* per-thread pagefault accounting, filled in by the client */
+	bool pf_tracked;
+	uint32_t pf_tickets;
+	uint32_t pf_sip_entries;
+	uint32_t pf_started;
+	uint32_t pf_done;
+};
+
+static uint32_t get_thread_space_address(struct online_debug_data *data, int thread)
+{
+	int x = thread % data->w_dim.x, y = thread / data->w_dim.x;
+
+	return 4 * (y * ALIGN(data->w_dim.x, data->w_dim.alignment) + x);
+}
+
+static uint32_t get_shared_space_address(struct online_debug_data *data)
+{
+	return get_thread_space_address(data, data->thread_count);
+}
+
+static struct dim_t walker_dimensions(int threads)
+{
+	uint32_t x_dim = min_t(x_dim, threads, WALKER_X_DIM);
+	struct dim_t ret = {
+		.x = x_dim,
+		.y = threads / x_dim,
+		.alignment = WALKER_ALIGNMENT
+	};
+
+	return ret;
+}
+
+static struct dim_t surface_dimensions(int threads)
+{
+	struct dim_t ret = walker_dimensions(threads);
+
+	ret.y = max_t(ret.y, threads / ret.x, 4);
+	ret.x *= SIMD_SIZE;
+	ret.alignment *= SIMD_SIZE;
+
+	return ret;
+}
+
+/* The pagefault accounting area starts on the row after the steering row. */
+static uint32_t pf_area_row(int threads)
+{
+	return surface_dimensions(threads).y + 1;
+}
+
+static bool pf_tracking(uint64_t flags, int gfx_ver)
+{
+	return flags & (SHADER_PAGEFAULT_READ | SHADER_PAGEFAULT_WRITE) &&
+	       gfx_ver >= 2000;
+}
+
+static struct intel_buf *create_uc_buf(int fd, int width, int height, uint64_t region)
+{
+	struct intel_buf *buf;
+
+	buf = intel_buf_create_full(buf_ops_create(fd), 0, width / 4, height,
+				    32, 0, I915_TILING_NONE, 0, 0, 0, region,
+				    DEFAULT_PAT_INDEX, DEFAULT_MOCS_INDEX);
+
+	return buf;
+}
+
+static int getenv_int(const char *var, int def_val)
+{
+	char *env = getenv(var);
+
+	return env ? atoi(env) : def_val;
+}
+
+static struct gpgpu_shader *online_shader_create(int fd, uint64_t flags)
+{
+	struct gpgpu_shader *shader = gpgpu_shader_create(fd);
+
+	if (shader->gfx_ver == 3000)
+		shader->grfs_per_thread = 96;
+
+	shader->simd_size = SIMD_SIZE;
+
+	if (flags & PAGEFAULT_STRESS_TEST)
+		shader->num_threads_in_tg = gpgpu_shader__get_max_threads_in_tg(shader);
+
+	return shader;
+}
+
+/*
+ * Thread groups for the pagefault stress tests: enough to fill the gpu
+ * ${IGT_PF_WAVES} or PAGEFAULT_STRESS_WAVES times over. Every wave faults again and costs a
+ * full pagefault cycle, so a few waves cover the overlapping cycles
+ * while keeping the run well inside the client timeout.
+ */
+static uint32_t get_stress_groups_per_wave(int fd, uint64_t flags)
+{
+	uint32_t subslices = xe_hwconfig_lookup_value_u32(fd, INTEL_HWCONFIG_MAX_SUBSLICE);
+	uint32_t eus_per_subslice =
+		xe_hwconfig_lookup_value_u32(fd, INTEL_HWCONFIG_MAX_EU_PER_SUBSLICE);
+	uint32_t threads_per_eu =
+		xe_hwconfig_lookup_value_u32(fd, INTEL_HWCONFIG_NUM_THREADS_PER_EU);
+	struct gpgpu_shader *shader = online_shader_create(fd, flags);
+	uint32_t threads_in_tg = shader->num_threads_in_tg;
+	uint32_t groups;
+
+	gpgpu_shader_destroy(shader);
+
+	/* A thread group is resident on one subslice. */
+	groups = subslices * (eus_per_subslice * threads_per_eu / threads_in_tg);
+	igt_assert_f(groups, "%u threads per group do not fit in a subslice of %u\n",
+		     threads_in_tg, eus_per_subslice * threads_per_eu);
+	igt_debug("%s(): %u subslices, %u threads in tg, %u groups per wave\n",
+		  __func__, subslices, threads_in_tg, groups);
+
+	return groups;
+}
+
+static int get_stress_number_of_threads(int fd, uint64_t flags)
+{
+	int waves = getenv_int("IGT_PF_WAVES", PAGEFAULT_STRESS_WAVES);
+
+	igt_assert_lt(0, waves);
+
+	return waves * get_stress_groups_per_wave(fd, flags);
+}
+
+static void vm_read(int fd, void *ptr, size_t count, off_t offset)
+{
+	igt_assert(fd >= 0);
+	igt_assert_eq(pread(fd, ptr, count, offset), count);
+}
+
+static void vm_write(int fd, void *ptr, size_t count, off_t offset)
+{
+	igt_assert(fd >= 0);
+	igt_assert_eq(pwrite(fd, ptr, count, offset), count);
+}
+
+static void vm_read_target(struct online_debug_data *data, void *ptr, size_t count, off_t offset)
+{
+	vm_read(data->vm_fd, ptr, count, data->target_offset + offset);
+}
+
+static void vm_write_target(struct online_debug_data *data, void *ptr, size_t count, off_t offset)
+{
+	vm_write(data->vm_fd, ptr, count, data->target_offset + offset);
+}
+
+static uint32_t vm_read_target_u32(struct online_debug_data *data, off_t offset)
+{
+	uint32_t ret;
+
+	vm_read_target(data, &ret, sizeof(ret), offset);
+	return ret;
+}
+
+static void vm_write_target_u32(struct online_debug_data *data, uint32_t value, off_t offset)
+{
+	vm_write_target(data, &value, sizeof(value), offset);
+}
+
+static int get_number_of_threads(struct online_debug_data *data)
+{
+	if (data->flags & SHADER_PAGEFAULT_ONE_OF_MANY)
+		return xe_query_eu_thread_count(data->drm_fd, 0);
+
+	if (data->flags & (PAGEFAULT_STRESS_TEST))
+		return get_stress_number_of_threads(data->drm_fd, data->flags);
+
+	if (data->flags & (SHADER_MIN_THREADS | SHADER_PAGEFAULT))
+		return 16;
+
+	if (data->flags & (TRIGGER_RESUME_ONE | TRIGGER_RESUME_SINGLE_WALK |
+	    TRIGGER_RESUME_PARALLEL_WALK | SHADER_CACHING_SRAM | SHADER_CACHING_VRAM))
+		return 32;
+
+	return 512;
+}
+
+
+/**
+ * emit_shader_pagefault_one_of_many:
+ * @shader: shader to be modified
+ * @pf_thread_number: thread number to trigger pagefault
+ *
+ * Emit code to trigger pagefault for one of many threads in a thread group.
+ */
+static void emit_shader_pagefault_one_of_many(struct gpgpu_shader *shader, uint32_t pf_thread_number)
+{
+	emit_iga64_code(shader, pagefault_one_of_many, R"(
+#if GFX_VER >= 2000
+// prepare load descriptor for page-faulting address
+	mov(8)		r30.0:uq	0x0:uq
+	mov(1)		r30.0:uq	0x12345678000:uq	//		PF	address
+	mov(1)		r30.2:ud	0x3f:ud
+	mov(1)		r30.4:ud	0x3f:ud
+	mov(1)		r30.7:ud	0x3:ud			//		4	bytes
+// calculate thread id: r20.0 = dim.x * tgid.y + tgid.x
+	mad(1)		r20.0:ud	r0.1<0;0>:ud		r0.6<0;0>:ud	r1.4<0>:ud
+// page-fault only for arbitrary thread
+	cmp(1)(eq)f0.0	null:ud		r20.0:ud		ARG(0):ud
+(f0.0)	send.ugm(1)	r31		r30			null		0x0	0x2128403	//	load_block2d.ugm.d32t.a64.uc.uc
+#endif
+	)", pf_thread_number);
+}
+
+static void emit_store_sr0_0(struct gpgpu_shader *shader)
+{
+	emit_iga64_code(shader, store_sr0_0, R"(
+	#if GFX_VER >= 2000
+	mov(1)		r7.0:ud		sr0.0:ud
+	SET_THREAD_SPACE_ADDR(r6, 0, 0:ud, 4)
+	(W) STORE_SPACE_DW(r6, r7)
+	#endif
+	)");
+}
+
+/*
+ * Take a ticket from the counter at the start of the accounting area and
+ * leave the address of this thread's record in r54 for pf_set_stage().
+ * Registers r50-r56 are reserved for this, sip_pf_count_entry() uses
+ * r60-r61.
+ */
+static void shader_pf_take_ticket(struct gpgpu_shader *shader, uint32_t area_row)
+{
+	emit_iga64_code(shader, pf_take_ticket, R"(
+#if GFX_VER >= 2000
+	// r50 = target address + pitch * area row, the ticket counter
+(W)	mul (1)		r50.0<1>:ud	R1_TGT_WIDTH	ARG(0):ud
+(W)	mov (1)		r51.0<1>:uq	R1_TGT_ADDRESS
+(W)	add (1)		r50.0<1>:uq	r51.0<0;1,0>:uq	r50.0<0;1,0>:ud
+	// r52 = ticket
+(W)	send.ugm (1)	r52	r50	null:0	0x0	0x04100588 // atomic_iinc.ugm.d32.a64
+	// r54 = counter + records offset + ticket * record size
+(W)	shl (1)		r53.0<1>:ud	r52.0<0;1,0>:ud	ARG(1):ud
+(W)	add (1)		r54.0<1>:uq	r50.0<0;1,0>:uq	r53.0<0;1,0>:ud
+(W)	add (1)		r54.0<1>:uq	r54.0<0;1,0>:uq	ARG(2):ud
+#endif
+	)", area_row, PF_RECORD_SHIFT, PF_AREA_RECORDS);
+}
+
+static void shader_pf_set_stage(struct gpgpu_shader *shader, uint32_t stage)
+{
+	emit_iga64_code(shader, pf_set_stage, R"(
+#if GFX_VER >= 2000
+(W)	mov (1)		r56.0<1>:ud	ARG(0):ud
+(W)	send.ugm (1)	null	r54	r56:1	0x0	0x04000584 // store.ugm.d32.a64
+#endif
+	)", stage);
+}
+
+static void sip_pf_count_entry(struct gpgpu_shader *sip, uint32_t area_row)
+{
+	emit_iga64_code(sip, pf_count_sip_entry, R"(
+#if GFX_VER >= 2000
+(W)	mul (1)		r60.0<1>:ud	R1_TGT_WIDTH	ARG(0):ud
+(W)	mov (1)		r61.0<1>:uq	R1_TGT_ADDRESS
+(W)	add (1)		r60.0<1>:uq	r61.0<0;1,0>:uq	r60.0<0;1,0>:ud
+(W)	add (1)		r60.0<1>:uq	r60.0<0;1,0>:uq	ARG(1):ud
+(W)	send.ugm (1)	null	r60	null:0	0x0	0x04000588 // atomic_iinc.ugm.d32.a64
+#endif
+	)", area_row, PF_AREA_SIP_ENTRIES * 4);
+}
+
+static struct gpgpu_shader *get_shader(struct online_debug_data *data)
+{
+	struct dim_t w_dim = walker_dimensions(data->thread_count);
+	struct dim_t s_dim = surface_dimensions(data->thread_count);
+	static struct gpgpu_shader *shader;
+
+	shader = online_shader_create(data->drm_fd, data->flags);
+
+	if (!(data->flags & TRIGGER_RESUME_SINGLE_WALK))
+		gpgpu_shader__write_dword(shader, SHADER_CANARY, 0);
+
+	if (data->flags & SHADER_BREAKPOINT) {
+		gpgpu_shader__nop(shader);
+		gpgpu_shader__breakpoint(shader);
+	} else if (data->flags & SHADER_LOOP) {
+		gpgpu_shader__label(shader, 0);
+		gpgpu_shader__write_dword(shader, SHADER_CANARY, 0);
+		gpgpu_shader__jump_neq(shader, 0, w_dim.y, STEERING_END_LOOP);
+		gpgpu_shader__write_dword(shader, SHADER_CANARY, 0);
+	} else if (data->flags & SHADER_SINGLE_STEP) {
+		gpgpu_shader__nop(shader);
+		gpgpu_shader__breakpoint(shader);
+		for (int i = 0; i < SINGLE_STEP_COUNT; i++)
+			gpgpu_shader__nop(shader);
+	} else if (data->flags & SHADER_N_NOOP_BREAKPOINT) {
+		for (int i = 0; i < SHADER_LOOP_N; i++) {
+			gpgpu_shader__nop(shader);
+			gpgpu_shader__breakpoint(shader);
+		}
+	} else if ((data->flags & SHADER_CACHING_SRAM) || (data->flags & SHADER_CACHING_VRAM)) {
+		uint32_t first_aip;
+
+		gpgpu_shader__nop(shader);
+		gpgpu_shader__breakpoint(shader);
+		first_aip = shader->size;
+		for (int i = 0; i < data->instruction_count; i++) {
+			gpgpu_shader__common_target_write_u32(shader, s_dim.y + i, CACHING_VALUE(i));
+			if (i == 0)
+				data->aip_step = sizeof(*shader->code) * (shader->size - first_aip);
+		}
+		gpgpu_shader__nop(shader);
+		gpgpu_shader__breakpoint(shader);
+	} else if (data->flags & SHADER_PAGEFAULT) {
+		if (pf_tracking(data->flags, shader->gfx_ver)) {
+			shader_pf_take_ticket(shader, pf_area_row(data->thread_count));
+			shader_pf_set_stage(shader, PF_STAGE_STARTED);
+		}
+
+		if (data->flags & SHADER_PAGEFAULT_READ) {
+			gpgpu_shader__read_a64_d32(shader, BAD_OFFSET);
+		} else if (data->flags & SHADER_PAGEFAULT_WRITE) {
+			gpgpu_shader__write_a64_d32(shader, BAD_OFFSET, BAD_CANARY);
+			gpgpu_shader__read_a64_d32(shader, BAD_OFFSET);
+		} else if (data->flags & SHADER_PAGEFAULT_ONE_OF_MANY) {
+			emit_shader_pagefault_one_of_many(shader, data->pf_thread_number);
+		} else if (data->flags & SHADER_PAGEFAULT_STORM) {
+			emit_iga64_code(shader, pagefault_storm, R"(
+#if GFX_VER >= 2000
+	// prepare load descriptor for page-faulting address
+	mov (8) r30.0<1>:uq 0x0:uq
+	mov (1) r30.0<1>:uq 0x12345678000:uq // PF base address
+	mov (1) r30.2<1>:ud 0x3f:ud
+	mov (1) r30.4<1>:ud 0x3f:ud
+	mov (1) r30.7<1>:ud 0x3:ud // 4 bytes
+	// calculate thread id: r20.0 = dim.x * tgid.y + tgid.x
+	(W) mad (1) r20.0<1>:ud r0.1<0;0>:ud r0.6<0;0>:ud r1.4<0>:ud
+	// Calculate per thread bad address offset
+	(W) shl (1) r20.0<1>:uq r20.0<0;1,0>:uq ARG(0):ud
+	// Add offset to base address
+	(W) add (1) r30.0<1>:uq r30.0<0;1,0>:uq r20.0<0;1,0>:ud
+	send.ugm (1) r31 r30 null 0x0 0x2128403 // load_block2d.ugm.d32t.a64.uc.uc
+#endif
+			)", data->pagefault_address_step);
+		}
+		gpgpu_shader__label(shader, 0);
+		gpgpu_shader__write_dword(shader, SHADER_CANARY, 0);
+		gpgpu_shader__jump_neq(shader, 0, w_dim.y, STEERING_END_LOOP);
+		gpgpu_shader__write_dword(shader, SHADER_CANARY, 0);
+
+		if (pf_tracking(data->flags, shader->gfx_ver))
+			shader_pf_set_stage(shader, PF_STAGE_DONE);
+	}
+
+	gpgpu_shader__eot(shader);
+
+	return shader;
+}
+
+static void sip_pagefault(struct online_debug_data *data,
+			  struct gpgpu_shader *sip)
+{
+	if (pf_tracking(data->flags, sip->gfx_ver))
+		sip_pf_count_entry(sip, pf_area_row(data->thread_count));
+
+	if (data->flags & (SHADER_PAGEFAULT_READ |
+			   SHADER_PAGEFAULT_WRITE |
+			   SHADER_PAGEFAULT_STORM))
+		gpgpu_shader__write_dword(sip, SIP_CANARY, 0);
+	else /* PAGEFAULT_ONE_OF_MANY */
+		emit_store_sr0_0(sip);
+}
+
+static struct gpgpu_shader *get_sip(struct online_debug_data *data)
+{
+	struct dim_t w_dim = walker_dimensions(data->thread_count);
+	static struct gpgpu_shader *sip;
+
+	sip = gpgpu_shader_create(data->drm_fd);
+
+	if (data->flags & SHADER_PAGEFAULT)
+		sip_pagefault(data, sip);
+	else
+		gpgpu_shader__write_aip(sip, 0);
+
+	gpgpu_shader__wait(sip);
+
+	if (data->flags & SIP_SINGLE_STEP)
+		gpgpu_shader__end_system_routine_step_if_eq(sip, w_dim.y, 0);
+	else
+		gpgpu_shader__end_system_routine(sip);
+
+	return sip;
+}
+
+static int eu_attentions_xor_count(const uint32_t *a, const uint32_t *b, uint32_t size)
+{
+	int count = 0;
+
+	for (int i = 0; i < size / 4 ; i++)
+		count += igt_hweight(a[i] ^ b[i]);
+
+	return count;
+}
+
+/* Threads set in @b but not in @a. */
+static int eu_attentions_new_count(const uint32_t *a, const uint32_t *b, uint32_t size)
+{
+	int count = 0;
+
+	for (int i = 0; i < size / 4; i++)
+		count += igt_hweight(~a[i] & b[i]);
+
+	return count;
+}
+
+static int count_canaries_eq(uint32_t *ptr, struct dim_t w_dim, uint32_t value)
+{
+	int count = 0;
+	int x, y;
+
+	for (x = 0; x < w_dim.x; x++)
+		for (y = 0; y < w_dim.y; y++)
+			if (READ_ONCE(ptr[x + ALIGN(w_dim.x, w_dim.alignment) * y]) == value)
+				count++;
+
+	return count;
+}
+
+static int count_canaries_neq(uint32_t *ptr, struct dim_t w_dim, uint32_t value)
+{
+	return w_dim.x * w_dim.y - count_canaries_eq(ptr, w_dim, value);
+}
+
+static const char *td_ctl_cmd_to_str(uint32_t cmd)
+{
+	switch (cmd) {
+	case DRM_XE_EUDEBUG_EU_CONTROL_CMD_INTERRUPT_ALL:
+		return "interrupt all";
+	case DRM_XE_EUDEBUG_EU_CONTROL_CMD_STOPPED:
+		return "stopped";
+	case DRM_XE_EUDEBUG_EU_CONTROL_CMD_RESUME:
+		return "resume";
+	default:
+		return "unknown command";
+	}
+}
+
+static int __eu_ctl(int debugfd,
+		    uint64_t exec_queue, uint64_t lrc,
+		    uint8_t *bitmask, uint32_t *bitmask_size,
+		    uint32_t cmd, uint64_t *seqno)
+{
+	struct drm_xe_eudebug_eu_control control = {
+		.exec_queue_handle = exec_queue,
+		.lrc_handle = lrc,
+		.cmd = cmd,
+		.bitmask_ptr = to_user_pointer(bitmask),
+	};
+	int ret;
+
+	if (bitmask_size)
+		control.bitmask_size = *bitmask_size;
+
+	ret = igt_ioctl(debugfd, DRM_XE_EUDEBUG_IOCTL_EU_CONTROL, &control);
+
+	if (ret < 0)
+		return -errno;
+
+	igt_debug("EU CONTROL[%llu]: %s\n", control.seqno, td_ctl_cmd_to_str(cmd));
+
+	if (bitmask_size)
+		*bitmask_size = control.bitmask_size;
+
+	if (seqno)
+		*seqno = control.seqno;
+
+	return 0;
+}
+
+
+static uint64_t eu_ctl(int debugfd,
+		       uint64_t exec_queue, uint64_t lrc,
+		       uint8_t *bitmask, uint32_t *bitmask_size, uint32_t cmd)
+{
+	uint64_t seqno;
+
+	igt_assert_eq(__eu_ctl(debugfd, exec_queue, lrc, bitmask,
+			       bitmask_size, cmd, &seqno), 0);
+
+	return seqno;
+}
+
+static bool intel_gen_needs_resume_wa(int fd)
+{
+	const uint32_t id = intel_get_drm_devid(fd);
+
+	return intel_gen(id) == 12 && intel_graphics_ver(id) < IP_VER(12, 55);
+}
+
+static uint64_t eu_ctl_resume(int fd, int debugfd,
+			      uint64_t exec_queue, uint64_t lrc,
+			      uint8_t *bitmask, uint32_t bitmask_size)
+{
+	int i;
+
+	/*  Wa_14011332042 */
+	if (intel_gen_needs_resume_wa(fd)) {
+		uint32_t *att_reg_half = (uint32_t *)bitmask;
+
+		for (i = 0; i < bitmask_size / sizeof(uint32_t); i += 2) {
+			att_reg_half[i] |= att_reg_half[i + 1];
+			att_reg_half[i + 1] |= att_reg_half[i];
+		}
+	}
+
+	return eu_ctl(debugfd, exec_queue, lrc, bitmask, &bitmask_size,
+		      DRM_XE_EUDEBUG_EU_CONTROL_CMD_RESUME);
+}
+
+static inline uint64_t eu_ctl_stopped(int debugfd,
+				      uint64_t exec_queue, uint64_t lrc,
+				      uint8_t *bitmask, uint32_t *bitmask_size)
+{
+	return eu_ctl(debugfd, exec_queue, lrc, bitmask, bitmask_size,
+		      DRM_XE_EUDEBUG_EU_CONTROL_CMD_STOPPED);
+}
+
+static inline uint64_t eu_ctl_interrupt_all(int debugfd,
+					    uint64_t exec_queue, uint64_t lrc)
+{
+	return eu_ctl(debugfd, exec_queue, lrc, NULL, 0,
+		      DRM_XE_EUDEBUG_EU_CONTROL_CMD_INTERRUPT_ALL);
+}
+
+static struct online_debug_data *
+online_debug_data_create(int drm_fd, struct drm_xe_engine_class_instance *hwe, uint64_t flags)
+{
+	const struct intel_device_info *info;
+	struct online_debug_data *data;
+	pthread_mutexattr_t attr;
+
+	data = mmap(0, ALIGN(sizeof(*data), PAGE_SIZE),
+		    PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+	igt_assert(data != MAP_FAILED);
+
+	data->drm_fd = drm_fd;
+	memcpy(&data->hwe, hwe, sizeof(*hwe));
+	data->flags = flags;
+	data->thread_count = get_number_of_threads(data);
+
+	/*
+	 * data lives in MAP_SHARED memory and is locked by both the debugger
+	 * and the forked client process, so the mutex must be process-shared.
+	 */
+	pthread_mutexattr_init(&attr);
+	pthread_mutexattr_setpshared(&attr, PTHREAD_PROCESS_SHARED);
+	pthread_mutex_init(&data->mutex, &attr);
+	pthread_mutexattr_destroy(&attr);
+
+	data->exec_queue_handle = -1ULL;
+	data->lrc_handle = -1ULL;
+	data->vm_fd = -1;
+	data->stepped_threads_count = -1;
+	data->w_dim = walker_dimensions(data->thread_count);
+	info = intel_get_device_info(intel_get_drm_devid(drm_fd));
+	data->gfx_ver = 100 * info->graphics_ver + info->graphics_rel;
+
+	return data;
+}
+
+static void online_debug_data_destroy(struct online_debug_data *data)
+{
+	pthread_mutex_destroy(&data->mutex);
+	free(data->aips_offset_table);
+	munmap(data, ALIGN(sizeof(*data), PAGE_SIZE));
+}
+
+static void wait_for_workloads_start(struct online_debug_data **data, int n)
+{
+	int count;
+	bool acked;
+
+	igt_for_milliseconds(n * STARTUP_TIMEOUT_MS) {
+		count = 0;
+		for (int i = 0; i < n; i++) {
+			pthread_mutex_lock(&data[i]->mutex);
+			acked = data[i]->acked;
+			pthread_mutex_unlock(&data[i]->mutex);
+			if (!acked)
+				continue;
+
+			if (vm_read_target_u32(data[i], 0) != 0)
+				count++;
+		}
+
+		if (count == n)
+			break;
+	}
+	igt_assert_eq(count, n);
+}
+
+static void wait_for_workload_start(struct online_debug_data *data)
+{
+	struct online_debug_data *array[] = { data };
+
+	wait_for_workloads_start(array, 1);
+}
+
+static void eu_attention_debug_trigger(struct xe_eudebug_debugger *d,
+				       struct drm_xe_eudebug_event *e)
+{
+	struct drm_xe_eudebug_event_eu_attention *att = (void *)e;
+	uint32_t *ptr = (uint32_t *)att->bitmask;
+
+	igt_debug("EVENT[%llu] eu-attenttion; threads=%d "
+		  "exec_queue[%llu], lrc[%llu], bitmask_size[%d]\n",
+		  att->base.seqno,
+		  igt_bitmap_hweight(att->bitmask, att->bitmask_size * 8),
+		  att->exec_queue_handle,
+		  att->lrc_handle, att->bitmask_size);
+
+	for (uint32_t i = 0; i < att->bitmask_size / 4; i += 2)
+		igt_debug("bitmask[%d] = 0x%08x%08x\n", i / 2, ptr[i], ptr[i + 1]);
+}
+
+
+static void eu_attention_reset_trigger(struct xe_eudebug_debugger *d,
+				       struct drm_xe_eudebug_event *e)
+{
+	struct drm_xe_eudebug_event_eu_attention *att = (void *)e;
+	uint32_t *ptr = (uint32_t *)att->bitmask;
+	struct online_debug_data *data = d->data;
+
+	igt_debug("EVENT[%llu] eu-attention with reset; threads=%d "
+		  "exec_queue[%llu], lrc[%llu], bitmask_size[%d]\n",
+		  att->base.seqno,
+		  igt_bitmap_hweight(att->bitmask, att->bitmask_size * 8),
+		  att->exec_queue_handle,
+		  att->lrc_handle, att->bitmask_size);
+
+	for (uint32_t i = 0; i < att->bitmask_size / 4; i += 2)
+		igt_debug("bitmask[%d] = 0x%08x%08x\n", i / 2, ptr[i], ptr[i + 1]);
+
+	xe_force_gt_reset_async(d->master_fd, data->hwe.gt_id);
+}
+
+static void only_nth_set_bit(uint8_t *dst, uint8_t *src, int size, int n)
+{
+	int count = 0;
+
+	for (int i = 0; i < size; i++) {
+		if (count < n) {
+			uint8_t tmp = src[i];
+
+			for (int j = 0; j < 8; j++) {
+				if (tmp & (1 << j)) {
+					count++;
+					if (count == n)
+						dst[i] |= (1 << j);
+					else
+						dst[i] &= ~(1 << j);
+				} else {
+					dst[i] &= ~(1 << j);
+				}
+			}
+		} else {
+			dst[i] = 0;
+		}
+	}
+}
+
+static void only_first_set_bit(uint8_t *dst, uint8_t *src, int size)
+{
+	return only_nth_set_bit(dst, src, size, 1);
+}
+
+/*
+ * Searches for the first instruction. It stands on assumption,
+ * that shader kernel is placed before sip within the bb.
+ */
+static uint32_t find_kernel_in_bb(struct gpgpu_shader *kernel,
+				  struct online_debug_data *data)
+{
+	uint32_t *p = kernel->code;
+	uint8_t *buf, *ptr;
+	uint32_t offset;
+
+	buf = malloc(data->bb_size);
+
+	vm_read(data->vm_fd, buf, data->bb_size, data->bb_offset);
+
+	ptr = memmem(buf, data->bb_size, p, kernel->size * sizeof(uint32_t));
+	igt_assert(ptr);
+
+	offset = ptr - buf;
+
+	free(buf);
+
+	return offset;
+}
+
+static bool set_breakpoint_once(struct xe_eudebug_debugger *d,
+				struct online_debug_data *data)
+{
+	const uint32_t breakpoint_bit = GENISA_BF_DBG_EXCEPTION;
+	size_t sz = sizeof(uint32_t);
+	bool breakpoint_set = false;
+	struct gpgpu_shader *kernel;
+	uint32_t aip;
+
+	kernel = get_shader(data);
+
+	if (!data->kernel_offset) {
+		uint32_t instr_usdw;
+
+		igt_assert(data->vm_fd != -1);
+		igt_assert(data->target_size != 0);
+		igt_assert(data->bb_size != 0);
+
+		data->kernel_offset = find_kernel_in_bb(kernel, data);
+
+		/* set breakpoint on last instruction */
+		aip = data->kernel_offset + kernel->size * 4 - 0x10;
+		vm_read(data->vm_fd, &instr_usdw, sz, data->bb_offset + aip);
+		instr_usdw |= breakpoint_bit;
+		vm_write(data->vm_fd, &instr_usdw, sz, data->bb_offset + aip);
+		fsync(data->vm_fd);
+
+		breakpoint_set = true;
+	}
+
+	gpgpu_shader_destroy(kernel);
+
+	return breakpoint_set;
+}
+
+static void get_aips_offset_table(struct online_debug_data *data, int threads)
+{
+	if (data->aips_offset_table)
+		return;
+
+	data->aips_offset_table = malloc(threads * sizeof(uint64_t));
+	igt_assert(data->aips_offset_table);
+
+	/*
+	 * Every thread dumps its AIP at the dword reserved for it in the
+	 * target surface, so the offsets follow directly from the walker
+	 * geometry. Do not try to discover them by scanning the surface for
+	 * dwords matching the first AIP - the rest of the surface is not
+	 * guaranteed to differ from it, which yields both too many entries
+	 * and offsets that belong to no thread at all.
+	 */
+	fsync(data->vm_fd);
+	for (int i = 0; i < threads; i++)
+		data->aips_offset_table[i] = get_thread_space_address(data, i);
+
+	data->first_aip = vm_read_target_u32(data, data->aips_offset_table[0]);
+
+	igt_debug("AIPs offset table:\n");
+	for (int i = 0; i < threads; i++)
+		igt_debug("%" PRIx64 "\n", data->aips_offset_table[i]);
+}
+
+static int get_stepped_threads_count(struct online_debug_data *data, int threads)
+{
+	int count = 0;
+	uint32_t aip;
+
+	fsync(data->vm_fd);
+	for (int i = 0; i < threads; i++) {
+		aip = vm_read_target_u32(data, data->aips_offset_table[i]);
+		if (aip != data->first_aip) {
+			igt_assert(aip == data->first_aip + 0x10);
+			count++;
+		}
+	}
+
+	return count;
+}
+
+
+static void set_steering_flag(struct online_debug_data *data, uint32_t val)
+{
+	igt_debug("Setting steering flag for workload to %#x.\n", val);
+	vm_write_target_u32(data, val, get_shared_space_address(data));
+	fsync(data->vm_fd);
+}
+
+#define MAX_PREEMPT_TIMEOUT 10ull
+static void eu_attention_resume_trigger(struct xe_eudebug_debugger *d,
+					struct drm_xe_eudebug_event *e)
+{
+	struct drm_xe_eudebug_event_eu_attention *att = (void *) e;
+	struct online_debug_data *data = d->data;
+	uint32_t bitmask_size = att->bitmask_size;
+	uint8_t *bitmask;
+	int i;
+
+	if (data->last_eu_control_seqno > att->base.seqno)
+		return;
+
+	pthread_mutex_lock(&data->mutex);
+	if (igt_nsec_elapsed(&data->exception_arrived) < (MAX_PREEMPT_TIMEOUT + 1) * NSEC_PER_SEC &&
+	    data->flags & TRIGGER_RESUME_DELAYED) {
+		pthread_mutex_unlock(&data->mutex);
+		return;
+	}
+	pthread_mutex_unlock(&data->mutex);
+
+	bitmask = calloc(1, att->bitmask_size);
+	igt_assert(bitmask);
+
+	eu_ctl_stopped(d->fd, att->exec_queue_handle,
+		       att->lrc_handle, bitmask, &bitmask_size);
+	igt_assert(bitmask_size == att->bitmask_size);
+
+	/* No guarantee that all pagefaulting eu threads will raise attention */
+	if (!(data->flags & SHADER_PAGEFAULT))
+		igt_assert(memcmp(bitmask, att->bitmask, att->bitmask_size) == 0);
+
+	pthread_mutex_lock(&data->mutex);
+	if (data->flags & TRIGGER_RESUME_ONE) {
+		only_first_set_bit(bitmask, bitmask, bitmask_size);
+	} else if (data->flags & TRIGGER_RESUME_DSS) {
+		uint64_t *event = (uint64_t *)att->bitmask;
+		uint64_t *resume = (uint64_t *)bitmask;
+
+		memset(bitmask, 0, bitmask_size);
+		for (i = 0; i < att->bitmask_size / sizeof(uint64_t); i++) {
+			if (!event[i])
+				continue;
+
+			resume[i] = event[i];
+			break;
+		}
+	} else if (data->flags & TRIGGER_RESUME_SET_BP) {
+		if (!set_breakpoint_once(d, data)) {
+			/* breakpoint already set, check if the first thread managed to hit it */
+			uint32_t expected, aip;
+			struct gpgpu_shader *kernel;
+
+			kernel = get_shader(data);
+			expected = data->kernel_offset + kernel->size * 4 - 0x10;
+
+			aip = vm_read_target_u32(data, 0);
+			igt_assert_eq_u32(aip, expected);
+
+			gpgpu_shader_destroy(kernel);
+		}
+	}
+
+	if (data->flags & (SHADER_LOOP | SHADER_PAGEFAULT))
+		set_steering_flag(data, STEERING_END_LOOP);
+	pthread_mutex_unlock(&data->mutex);
+
+	data->last_eu_control_seqno = eu_ctl_resume(d->master_fd, d->fd,
+						    att->exec_queue_handle, att->lrc_handle,
+						    bitmask, att->bitmask_size);
+	igt_gettime(&data->resumed);
+
+	free(bitmask);
+}
+
+static void eu_attention_resume_single_step_trigger(struct xe_eudebug_debugger *d,
+						    struct drm_xe_eudebug_event *e)
+{
+	struct drm_xe_eudebug_event_eu_attention *att = (void *) e;
+	struct online_debug_data *data = d->data;
+	const int threads = data->thread_count;
+	uint32_t val;
+
+	get_aips_offset_table(data, threads);
+
+	if (data->last_eu_control_seqno > att->base.seqno)
+		return;
+
+	if (data->flags & TRIGGER_RESUME_PARALLEL_WALK) {
+		if (data->stepped_threads_count != -1)
+			if (data->steps_done < SINGLE_STEP_COUNT) {
+				int stepped_threads_count_after_resume =
+						get_stepped_threads_count(data, threads);
+				igt_debug("Stepped threads after: %d\n",
+					  stepped_threads_count_after_resume);
+
+				if (stepped_threads_count_after_resume == threads) {
+					data->first_aip += 0x10;
+					data->steps_done++;
+				}
+
+				igt_debug("Shader steps: %d\n", data->steps_done);
+				igt_assert(data->stepped_threads_count == 0);
+				igt_assert(stepped_threads_count_after_resume == threads);
+			}
+
+		if (data->steps_done < SINGLE_STEP_COUNT) {
+			data->stepped_threads_count = get_stepped_threads_count(data, threads);
+			igt_debug("Stepped threads before: %d\n", data->stepped_threads_count);
+		}
+
+		val = data->steps_done < SINGLE_STEP_COUNT ? STEERING_SINGLE_STEP :
+							     STEERING_CONTINUE;
+	} else if (data->flags & TRIGGER_RESUME_SINGLE_WALK) {
+		if (data->stepped_threads_count != -1)
+			if (data->steps_done < 2) {
+				int stepped_threads_count_after_resume =
+						get_stepped_threads_count(data, threads);
+				igt_debug("Stepped threads after: %d\n",
+					  stepped_threads_count_after_resume);
+
+				if (stepped_threads_count_after_resume == threads) {
+					data->first_aip += 0x10;
+					data->steps_done++;
+					free(data->single_step_bitmask);
+					data->single_step_bitmask = 0;
+				}
+
+				igt_debug("Shader steps: %d\n", data->steps_done);
+				igt_assert(data->stepped_threads_count +
+					   (intel_gen_needs_resume_wa(d->master_fd) ? 2 : 1) ==
+					   stepped_threads_count_after_resume);
+			}
+
+		if (data->steps_done < 2) {
+			data->stepped_threads_count = get_stepped_threads_count(data, threads);
+			igt_debug("Stepped threads before: %d\n", data->stepped_threads_count);
+			if (intel_gen_needs_resume_wa(d->master_fd)) {
+				if (!data->single_step_bitmask) {
+					data->single_step_bitmask = malloc(att->bitmask_size *
+									   sizeof(uint8_t));
+					igt_assert(data->single_step_bitmask);
+					memcpy(data->single_step_bitmask, att->bitmask,
+					       att->bitmask_size);
+				}
+
+				only_first_set_bit(att->bitmask, data->single_step_bitmask,
+						   att->bitmask_size);
+			} else
+				only_nth_set_bit(att->bitmask, att->bitmask, att->bitmask_size,
+						 data->stepped_threads_count + 1);
+		}
+
+		val = data->steps_done < 2 ? STEERING_SINGLE_STEP : STEERING_CONTINUE;
+	}
+
+	set_steering_flag(data, val);
+
+	data->last_eu_control_seqno = eu_ctl_resume(d->master_fd, d->fd,
+						    att->exec_queue_handle, att->lrc_handle,
+						    att->bitmask, att->bitmask_size);
+
+	if (data->single_step_bitmask)
+		for (int i = 0; i < att->bitmask_size; i++)
+			data->single_step_bitmask[i] &= ~att->bitmask[i];
+}
+
+static void exec_queue_trigger(struct xe_eudebug_debugger *d,
+			       struct drm_xe_eudebug_event *e)
+{
+	struct drm_xe_eudebug_event_exec_queue *eq = (void *)e;
+	struct online_debug_data *data = d->data;
+
+	if (e->flags & DRM_XE_EUDEBUG_EVENT_DESTROY)
+		return;
+
+	pthread_mutex_lock(&data->mutex);
+	data->exec_queue_handle = eq->exec_queue_handle;
+	data->lrc_handle = eq->lrc_handle[0];
+	pthread_mutex_unlock(&data->mutex);
+}
+
+static void vm_open_trigger(struct xe_eudebug_debugger *d,
+			    struct drm_xe_eudebug_event *e)
+{
+	struct drm_xe_eudebug_event_vm *vm = (void *)e;
+	struct online_debug_data *data = d->data;
+	struct drm_xe_eudebug_vm_open vo = {
+		.vm_handle = vm->vm_handle,
+	};
+	int fd;
+
+	if (e->flags & DRM_XE_EUDEBUG_EVENT_CREATE) {
+		fd = igt_ioctl(d->fd, DRM_XE_EUDEBUG_IOCTL_VM_OPEN, &vo);
+		igt_assert_lte(0, fd);
+
+		pthread_mutex_lock(&data->mutex);
+		igt_assert(data->vm_fd == -1);
+		data->vm_fd = fd;
+		pthread_mutex_unlock(&data->mutex);
+		return;
+	}
+
+	pthread_mutex_lock(&data->mutex);
+	close(data->vm_fd);
+	data->vm_fd = -1;
+	pthread_mutex_unlock(&data->mutex);
+}
+
+static void online_debug_data_trigger(struct xe_eudebug_debugger *d, struct drm_xe_eudebug_event *e)
+{
+	struct drm_xe_eudebug_event_vm_bind_op_debug_data *ed = (void *)e;
+	struct online_debug_data *data = d->data;
+
+	if (!(e->flags & DRM_XE_EUDEBUG_EVENT_CREATE))
+		return;
+
+	igt_assert(ed->flags & DRM_XE_VM_BIND_DEBUG_DATA_FLAG_PSEUDO);
+
+	pthread_mutex_lock(&data->mutex);
+	switch (ed->pseudopath) {
+	case DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_SBA_AREA:
+		data->bb_offset = ed->addr;
+		data->bb_size = ed->range;
+		break;
+	case DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_MODULE_AREA:
+		/*
+		 * The pages mapped underneath the threads to resolve a
+		 * pagefault are annotated the same way. Taking them for the
+		 * target area would point every read at the blank page that
+		 * was just mapped, and no thread would ever look halted.
+		 */
+		if (ed->addr == BAD_OFFSET)
+			break;
+
+		data->target_offset = ed->addr;
+		data->target_size = ed->range;
+		break;
+	default:
+		break;
+	}
+	pthread_mutex_unlock(&data->mutex);
+}
+
+
+static struct intel_bb *xe_bb_create_on_offset(int fd, uint32_t exec_queue, uint32_t vm,
+					       uint64_t offset, uint32_t size, uint64_t region)
+{
+	struct intel_bb *ibb;
+
+	ibb = intel_bb_create_with_context_in_region(fd, exec_queue, vm, NULL, size, region);
+
+	/* update intel bb offset */
+	intel_bb_remove_object(ibb, ibb->handle, ibb->batch_offset, ibb->size);
+	intel_bb_add_object(ibb, ibb->handle, ibb->size, offset, ibb->alignment, false);
+	ibb->batch_offset = offset;
+
+	return ibb;
+}
+
+static size_t get_bb_size(int fd, struct gpgpu_shader *shader)
+{
+	size_t shader_size = shader->size * sizeof(uint32_t);
+
+	return ALIGN(shader_size, PAGE_SIZE) + xe_cs_prefetch_size(fd);
+}
+
+static uint64_t get_memory_region(int fd, uint64_t flags, int region_bitmask)
+{
+	flags &= region_bitmask;
+
+	if (flags & BB_IN_SRAM || flags & TARGET_IN_SRAM)
+		return system_memory(fd);
+	if (flags & BB_IN_VRAM || flags & TARGET_IN_VRAM)
+		return vram_memory(fd, 0);
+	return vram_if_possible(fd, 0);
+}
+
+#define USER_FENCE_VALUE	0xdeadbeefdeadbeefull
+#define FIVE_SEC		(5LL * NSEC_PER_SEC)
+
+static void bind_system_allocator(int fd, uint32_t vm)
+{
+	struct drm_xe_sync sync = {
+		.type = DRM_XE_SYNC_TYPE_USER_FENCE,
+		.flags = DRM_XE_SYNC_FLAG_SIGNAL,
+		.timeline_value = USER_FENCE_VALUE,
+	};
+	struct bo_sync {
+		uint64_t sync;
+	} *bo_sync;
+	int va_bits = xe_va_bits(fd);
+
+	bo_sync = aligned_alloc(xe_get_default_alignment(fd), sizeof(*bo_sync));
+	igt_assert(bo_sync);
+	sync.addr = to_user_pointer(&bo_sync->sync);
+	__xe_vm_bind_assert(fd, vm, 0, 0, 0, 0, 0x1ull << va_bits,
+			    DRM_XE_VM_BIND_OP_MAP,
+			    DRM_XE_VM_BIND_FLAG_CPU_ADDR_MIRROR,
+			    &sync, 1, 0, 0);
+	xe_wait_ufence(fd, &bo_sync->sync, USER_FENCE_VALUE, 0, FIVE_SEC);
+	free(bo_sync);
+}
+
+static void pf_collect(struct online_debug_data *data, int fd,
+		       struct intel_buf *buf, uint32_t hw_threads)
+{
+	uint64_t offset = (uint64_t)buf->surface[0].stride * pf_area_row(data->thread_count);
+	uint32_t *ptr, *area, stage;
+
+	igt_assert_lte(offset + PF_AREA_RECORDS + hw_threads * PF_RECORD_SIZE, buf->size);
+
+	ptr = xe_bo_mmap_ext(fd, buf->handle, buf->size, PROT_READ);
+	area = ptr + offset / sizeof(uint32_t);
+
+	data->pf_tickets = READ_ONCE(area[PF_AREA_TICKETS]);
+	data->pf_sip_entries = READ_ONCE(area[PF_AREA_SIP_ENTRIES]);
+	for (uint32_t i = 0; i < hw_threads; i++) {
+		stage = READ_ONCE(area[(PF_AREA_RECORDS + i * PF_RECORD_SIZE) / sizeof(uint32_t)]);
+		if (stage == PF_STAGE_STARTED || stage == PF_STAGE_DONE)
+			data->pf_started++;
+		if (stage == PF_STAGE_DONE)
+			data->pf_done++;
+	}
+
+	munmap(ptr, buf->size);
+}
+
+static bool exec_queue_banned(int fd, uint32_t exec_queue)
+{
+	struct drm_xe_exec_queue_get_property args = {
+		.exec_queue_id = exec_queue,
+		.property = DRM_XE_EXEC_QUEUE_GET_PROPERTY_BAN,
+	};
+
+	do_ioctl(fd, DRM_IOCTL_XE_EXEC_QUEUE_GET_PROPERTY, &args);
+
+	return args.value;
+}
+
+static void run_online_client(struct xe_eudebug_client *c)
+{
+	int threads;
+	const uint64_t target_offset = 0x1a000000;
+	const uint64_t bb_offset = 0x1b000000;
+	size_t bb_size;
+	struct online_debug_data *data = c->data;
+	struct drm_xe_engine_class_instance hwe = data->hwe;
+	struct drm_xe_ext_set_property ext = {
+		.base.name = DRM_XE_EXEC_QUEUE_EXTENSION_SET_PROPERTY,
+		.property = DRM_XE_EXEC_QUEUE_SET_PROPERTY_EUDEBUG,
+		.value = DRM_XE_EXEC_QUEUE_EUDEBUG_FLAG_ENABLE,
+	};
+	struct drm_xe_exec_queue_create create = {
+		.instances = to_user_pointer(&hwe),
+		.width = 1,
+		.num_placements = 1,
+		.extensions = data->flags & DISABLE_DEBUG_MODE ? 0 : to_user_pointer(&ext)
+	};
+	struct dim_t w_dim;
+	struct dim_t s_dim;
+	struct timespec ts = { };
+	struct gpgpu_shader *sip, *shader;
+	struct intel_bb *ibb;
+	struct intel_buf *buf;
+	uint32_t *ptr;
+	int vm_flags;
+
+	threads = data->thread_count;
+	w_dim = walker_dimensions(threads);
+	s_dim = surface_dimensions(threads);
+
+	shader = get_shader(data);
+	bb_size = get_bb_size(c->fd, shader);
+
+	data->num_threads_in_tg = shader->num_threads_in_tg;
+
+	/* Additional memory for steering control */
+	if (data->flags & SHADER_LOOP || data->flags & SHADER_SINGLE_STEP || data->flags & SHADER_PAGEFAULT)
+		s_dim.y++;
+	/* Additional memory for the pagefault accounting */
+	data->pf_tracked = pf_tracking(data->flags, shader->gfx_ver);
+	if (data->pf_tracked) {
+		uint32_t area_row = pf_area_row(threads);
+
+		igt_assert_lte(s_dim.y, area_row);
+		s_dim.y = area_row + DIV_ROUND_UP(PF_AREA_RECORDS +
+						  threads * data->num_threads_in_tg *
+						  PF_RECORD_SIZE, s_dim.x);
+	}
+	/* Additional memory for caching check */
+	if ((data->flags & SHADER_CACHING_SRAM) || (data->flags & SHADER_CACHING_VRAM))
+		s_dim.y += data->instruction_count;
+	buf = create_uc_buf(c->fd, s_dim.x, s_dim.y,
+			    get_memory_region(c->fd, data->flags, TARGET_REGION_BITMASK));
+
+	buf->addr.offset = target_offset;
+
+	vm_flags = XE_EUDEBUG_VM_FLAGS;
+
+	create.vm_id = xe_eudebug_client_vm_create(c, vm_flags, 0);
+
+	if (data->flags & CPU_ADDR_MIRROR_VM)
+		bind_system_allocator(c->fd, create.vm_id);
+
+	xe_eudebug_client_vm_bind_debug_data_add(c, create.vm_id, 0, bb_offset, bb_size,
+						 DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_SBA_AREA,
+						 NULL, NULL, 0);
+	xe_eudebug_client_vm_bind_debug_data_add(c, create.vm_id, 0, target_offset, buf->size,
+						 DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_MODULE_AREA,
+						 NULL, NULL, 0);
+
+	xe_eudebug_client_exec_queue_create(c, &create);
+
+	ibb = xe_bb_create_on_offset(c->fd, create.exec_queue_id, create.vm_id, bb_offset, bb_size,
+				     get_memory_region(c->fd, data->flags, BB_REGION_BITMASK));
+	intel_bb_set_lr_mode(ibb, true);
+
+	sip = get_sip(data);
+
+	igt_nsec_elapsed(&ts);
+
+	gpgpu_shader_exec(ibb, buf, w_dim.x, w_dim.y, shader, sip, 0, 0);
+
+	gpgpu_shader_destroy(sip);
+	gpgpu_shader_destroy(shader);
+
+	intel_bb_sync(ibb);
+
+	data->exec_queue_banned = exec_queue_banned(c->fd, create.exec_queue_id);
+
+	if (data->flags & TRIGGER_RECONNECT)
+		xe_eudebug_client_wait_stage(c, DEBUGGER_REATTACHED);
+	else
+		/* Make sure it wasn't the timeout. */
+		igt_assert_lt_u64(igt_nsec_elapsed(&ts), c->timeout_ms * NSEC_PER_MSEC);
+
+	if (!(data->flags & DO_NOT_EXPECT_CANARIES)) {
+		ptr = xe_bo_mmap_ext(c->fd, buf->handle, buf->size, PROT_READ);
+		data->thread_hit_count = count_canaries_neq(ptr, w_dim, 0);
+		igt_assert_f(data->thread_hit_count, "No canaries found, nothing executed?\n");
+
+		if ((data->flags & SHADER_BREAKPOINT || data->flags & TRIGGER_RESUME_SET_BP ||
+		     data->flags & SHADER_N_NOOP_BREAKPOINT) &&
+		    !(data->flags & DISABLE_DEBUG_MODE)) {
+			uint32_t aip = ptr[0];
+
+			igt_assert_f(aip != SHADER_CANARY,
+				     "Workload executed but breakpoint not hit!\n");
+			igt_assert_eq(count_canaries_eq(ptr, w_dim, aip), data->thread_hit_count);
+			igt_debug("Breakpoint hit in %d threads, AIP=0x%08x\n",
+				  data->thread_hit_count,
+				  aip);
+		}
+
+		munmap(ptr, buf->size);
+	}
+
+	if (data->pf_tracked)
+		pf_collect(data, c->fd, buf, threads * data->num_threads_in_tg);
+
+	intel_bb_destroy(ibb);
+
+	xe_eudebug_client_exec_queue_destroy(c, &create);
+	xe_eudebug_client_vm_bind_debug_data_remove(c, create.vm_id, bb_offset, bb_size);
+	xe_eudebug_client_vm_bind_debug_data_remove(c, create.vm_id, target_offset, buf->size);
+	xe_eudebug_client_vm_destroy(c, create.vm_id);
+
+	intel_buf_destroy(buf);
+}
+
+static struct xe_eudebug_session *
+online_session_create(int fd, struct drm_xe_engine_class_instance *hwe, uint64_t flags,
+		      xe_eudebug_session_work_fn work)
+{
+	struct online_debug_data *data = online_debug_data_create(fd, hwe, flags);
+
+	return xe_eudebug_session_create(fd, run_online_client, work, data);
+}
+
+static void online_session_destroy(struct xe_eudebug_session *s)
+{
+	struct online_debug_data *data = s->priv;
+
+	xe_eudebug_session_destroy(s);
+	online_debug_data_destroy(data);
+}
+
+/* The debug data the client binds carries the target parameters */
+static void online_add_debug_data_triggers(struct xe_eudebug_session *s)
+{
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM, vm_open_trigger);
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
+					online_debug_data_trigger);
+}
+
+/* Record each attention, then let @handler act on it */
+static void online_add_attention_triggers(struct xe_eudebug_session *s,
+					  xe_eudebug_trigger_fn handler)
+{
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EU_ATTENTION,
+					eu_attention_debug_trigger);
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EU_ATTENTION, handler);
+}
+
+/* Session work: interrupt all threads once the workload runs */
+static void online_interrupt_all_work(struct xe_eudebug_session *s)
+{
+	struct online_debug_data *data = s->priv;
+
+	wait_for_workload_start(data);
+
+	pthread_mutex_lock(&data->mutex);
+	igt_assert(data->exec_queue_handle != -1);
+	eu_ctl_interrupt_all(s->debugger->fd,
+			     data->exec_queue_handle, data->lrc_handle);
+	pthread_mutex_unlock(&data->mutex);
+}
+
+static bool intel_gen_has_lockstep_eus(int fd)
+{
+	const uint32_t id = intel_get_drm_devid(fd);
+
+	/*
+	 * Lockstep (or in some parlance, fused) EUs are pair of EUs
+	 * that work in sync, supposedly same clock and same control flow.
+	 * Thus for attentions, if the control has breakpoint, both will be
+	 * excepted into SIP. In this level, the hardware has only one attention
+	 * thread bit for units. PVC is the first one without lockstepping.
+	 */
+	return !(intel_graphics_ver(id) == IP_VER(12, 60) || intel_gen(id) >= 20);
+}
+
+static int query_attention_bitmask_size(int fd, int gt)
+{
+	uint32_t threads_per_eu = xe_hwconfig_lookup_value_u32(fd, INTEL_HWCONFIG_NUM_THREADS_PER_EU);
+	struct drm_xe_query_topology_mask *c_dss = NULL, *g_dss = NULL, *eu_per_dss = NULL;
+	struct drm_xe_query_topology_mask *topology, *topo;
+	uint32_t size;
+	int i, max_eu_count;
+
+	topology = xe_query_device(fd, DRM_XE_DEVICE_QUERY_GT_TOPOLOGY, &size);
+
+	xe_for_each_topology_mask(topology, size, topo) {
+		if (topo->gt_id != gt)
+			continue;
+
+		if (topo->type == DRM_XE_TOPO_DSS_GEOMETRY)
+			g_dss = topo;
+		else if (topo->type == DRM_XE_TOPO_DSS_COMPUTE)
+			c_dss = topo;
+		else if (topo->type == DRM_XE_TOPO_EU_PER_DSS ||
+			 topo->type == DRM_XE_TOPO_SIMD16_EU_PER_DSS)
+			eu_per_dss = topo;
+	}
+
+	igt_assert(g_dss && c_dss && eu_per_dss);
+	igt_assert_eq_u32(c_dss->num_bytes, g_dss->num_bytes);
+
+	for (i = 0; i < c_dss->num_bytes; i++)
+		c_dss->mask[i] |= g_dss->mask[i];
+
+	max_eu_count = igt_bitmap_fls(c_dss->mask, c_dss->num_bytes * 8) *
+		       igt_bitmap_hweight(eu_per_dss->mask, eu_per_dss->num_bytes * 8);
+
+	if (intel_gen_has_lockstep_eus(fd))
+		max_eu_count /= 2;
+
+	free(topology);
+
+	return max_eu_count * DIV_ROUND_UP(threads_per_eu, 8);
+}
+
+static struct drm_xe_eudebug_event_exec_queue *
+match_attention_with_exec_queue(struct xe_eudebug_event_log *log,
+				struct drm_xe_eudebug_event_eu_attention *ea)
+{
+	struct drm_xe_eudebug_event_exec_queue *ee;
+	struct drm_xe_eudebug_event *event = NULL, *current = NULL, *matching_destroy = NULL;
+	int lrc_idx;
+
+	xe_eudebug_for_each_event(event, log) {
+		if (event->type == DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE &&
+		    event->flags == DRM_XE_EUDEBUG_EVENT_CREATE) {
+			ee = (struct drm_xe_eudebug_event_exec_queue *)event;
+
+			if (ee->exec_queue_handle != ea->exec_queue_handle)
+				continue;
+
+			for (lrc_idx = 0; lrc_idx < ee->width; lrc_idx++) {
+				if (ee->lrc_handle[lrc_idx] == ea->lrc_handle)
+					break;
+			}
+
+			if (lrc_idx >= ee->width) {
+				igt_debug("No matching lrc handle within matching exec_queue!");
+				continue;
+			}
+
+			/* event logs are sorted, every found next would not be present. */
+			if (ea->base.seqno < ee->base.seqno)
+				break;
+
+			/* sanity check whether attention did
+			 * not appear yet on already destroyed exec_queue
+			 */
+			current = event;
+			xe_eudebug_for_each_event(current, log) {
+				if (current->type == DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE &&
+				    current->flags == DRM_XE_EUDEBUG_EVENT_DESTROY) {
+					uint8_t offset = sizeof(struct drm_xe_eudebug_event);
+
+					if (memcmp((uint8_t *)current + offset,
+						   (uint8_t *)event + offset,
+						   current->len - offset) == 0) {
+						matching_destroy = current;
+					}
+				}
+			}
+
+			if (!matching_destroy || ea->base.seqno > matching_destroy->seqno)
+				continue;
+
+			return ee;
+		}
+	}
+
+	return NULL;
+}
+
+static void online_session_check(struct xe_eudebug_session *s)
+{
+	struct drm_xe_eudebug_event_eu_attention *ea = NULL;
+	struct drm_xe_eudebug_event_pagefault *pf = NULL;
+	struct drm_xe_eudebug_event *event = NULL;
+	struct online_debug_data *data = s->client->data;
+	uint64_t flags = data->flags;
+	bool expect_exception = flags & DISABLE_DEBUG_MODE ? false : true;
+	bool exception_raised = false;
+	int bitmask_size;
+	int pagefault_threads = 0;
+	int faulted_threads = 0;
+	int threads_reported = 0;
+	int threads_resolved = 0;
+	/* pagefault coverage */
+	int pf_events = 0, pf_events_before = 0, pf_events_forced = 0;
+	int pf_max_faulted = 0;
+
+	xe_eudebug_session_check(s, true, XE_EUDEBUG_FILTER_EVENT_VM_BIND |
+					  XE_EUDEBUG_FILTER_EVENT_VM_BIND_OP_DEBUG_DATA |
+					  XE_EUDEBUG_FILTER_EVENT_VM_BIND_UFENCE);
+
+	bitmask_size = query_attention_bitmask_size(s->debugger->master_fd, data->hwe.gt_id);
+	xe_eudebug_for_each_event(event, s->debugger->log) {
+		if (event->type == DRM_XE_EUDEBUG_EVENT_EU_ATTENTION) {
+			ea = (struct drm_xe_eudebug_event_eu_attention *)event;
+
+			igt_assert(event->flags == DRM_XE_EUDEBUG_EVENT_STATE_CHANGE);
+			igt_assert_eq(ea->bitmask_size, bitmask_size);
+			igt_assert(match_attention_with_exec_queue(s->debugger->log, ea));
+			exception_raised = true;
+		} else if (event->type == DRM_XE_EUDEBUG_EVENT_PAGEFAULT) {
+			uint32_t after_offset = bitmask_size / sizeof(uint32_t);
+			uint32_t resolved_offset = bitmask_size / sizeof(uint32_t) * 2;
+			uint32_t *ptr = NULL;
+
+			int before, after, faulted;
+
+			pf = igt_container_of(event, pf, base);
+			ptr = (uint32_t *) pf->bitmask;
+			igt_assert_eq(pf->bitmask_size, bitmask_size * 3);
+
+			before = igt_bitmap_hweight(ptr, bitmask_size * 8);
+			after = igt_bitmap_hweight(ptr + after_offset, bitmask_size * 8);
+			faulted = eu_attentions_new_count(ptr + after_offset,
+							  ptr + resolved_offset,
+							  bitmask_size);
+			pf_events++;
+			pf_events_before += before > 0;
+			pf_events_forced += after > before;
+			pf_max_faulted = max(pf_max_faulted, faulted);
+
+			pagefault_threads += eu_attentions_xor_count(ptr + after_offset,
+								     ptr + resolved_offset,
+								     bitmask_size);
+			faulted_threads += faulted;
+			threads_reported += igt_bitmap_hweight(ptr + resolved_offset, bitmask_size * 8);
+			threads_resolved += igt_bitmap_hweight(ptr + resolved_offset, bitmask_size * 8);
+			/* There could be some 'before' threads which should be excluded */
+			threads_resolved -= igt_bitmap_hweight(ptr, bitmask_size * 8);
+		}
+	}
+
+	/*
+	 * We can expect attention to sum up only
+	 * if we have a breakpoint set and we resume all threads always.
+	 */
+	if (flags == SHADER_BREAKPOINT || flags == TRIGGER_UFENCE_SET_BREAKPOINT)
+		igt_assert_eq(data->thread_count, data->thread_hit_count);
+
+	igt_assert_eq(expect_exception, exception_raised);
+
+	if (flags & SHADER_PAGEFAULT && data->pf_tracked) {
+		uint32_t hw_threads = data->thread_count * data->num_threads_in_tg;
+
+		/*
+		 * Every hw thread took a ticket and reached the end. Each sip
+		 * entry shows up in the 'resolved' attentions of exactly one
+		 * pagefault event. Threads already in 'before' entered sip
+		 * since the previous event and are reported for the first
+		 * time, so they are not subtracted.
+		 */
+		igt_debug("%s(): hw threads %u, tickets %u, started %u, done %u, "
+			  "sip entries %u, threads reported %d, resolved %d, faulted %d\n",
+			  __func__, hw_threads, data->pf_tickets, data->pf_started,
+			  data->pf_done, data->pf_sip_entries, threads_reported,
+			  threads_resolved, faulted_threads);
+		igt_assert_eq_u32(data->pf_tickets, hw_threads);
+		igt_assert_eq_u32(data->pf_started, hw_threads);
+		igt_assert_eq_u32(data->pf_done, hw_threads);
+		igt_assert_eq(data->pf_sip_entries, threads_reported);
+
+		/*
+		 * Which of the pagefault handling situations this run went
+		 * through: several cycles, threads stopping between cycles
+		 * ('before'), running threads stopped by force exception
+		 * ('after'), how many faults one cycle handled, and threads
+		 * faulting more than once. Only the number of cycles is
+		 * structural, the rest depends on timing.
+		 */
+		igt_info("pagefault coverage: %u groups of %u, %d events, %d with threads "
+			 "stopped before, %d with threads force stopped, at most %d faults "
+			 "in one event, %d fault reports for %u hw threads\n",
+			 data->thread_count, data->num_threads_in_tg, pf_events,
+			 pf_events_before, pf_events_forced, pf_max_faulted,
+			 faulted_threads, hw_threads);
+		if (flags & PAGEFAULT_STRESS_TEST &&
+		    data->thread_count > get_stress_groups_per_wave(data->drm_fd, flags))
+			igt_assert_lte(2, pf_events);
+
+		/*
+		 * A thread can fault more than once, so this counts fault
+		 * reports rather than threads and has no upper bound.
+		 */
+		igt_assert(faulted_threads > 0);
+	} else if (flags & SHADER_PAGEFAULT) {
+		/*
+		 * With num_threads_in_tg > 1 not all data->thread_count may start
+		 * as it may reach physical number of threads.
+		 * The limit is subslices * eus per subslice * threads per eu.
+		 * So for limit 1280 and TG 64 we may get as much as 18 threads in SIP.
+		 */
+		igt_debug("%s(): Threads resolved %u\n", __func__, threads_resolved);
+		igt_debug("%s(): Pagefault threads %u\n", __func__, pagefault_threads);
+		igt_debug("%s(): Threads in SIP: %u, num_threads_in_tg: %u. Threads resolved: %u, Thread count: %u\n",
+			  __func__, data->threads_in_sip, data->num_threads_in_tg, threads_resolved, data->thread_count);
+		igt_assert_eq_u32(data->threads_in_sip * data->num_threads_in_tg,
+				  (uint32_t)threads_resolved);
+		igt_assert_lte_u32(data->threads_in_sip, data->thread_count);
+		igt_assert(pagefault_threads > 0);
+		igt_assert_lte(pagefault_threads, data->thread_count * data->num_threads_in_tg);
+
+	}
+
+	if (flags & (SHADER_CACHING_SRAM | SHADER_CACHING_VRAM)) {
+		igt_assert_eq(data->steps_done, data->instruction_count + 2);
+	}
+
+	if (flags & SHADER_PAGEFAULT_ONE_OF_MANY)
+		igt_assert_eq(data->thread_hit_count, 1);
+}
+
+static void ufence_ack_trigger(struct xe_eudebug_debugger *d,
+			       struct drm_xe_eudebug_event *e)
+{
+	struct drm_xe_eudebug_event_vm_bind_ufence *ef = (void *)e;
+	struct online_debug_data *data = d->data;
+
+	if (e->flags & DRM_XE_EUDEBUG_EVENT_CREATE) {
+		xe_eudebug_ack_ufence(d->fd, ef);
+		pthread_mutex_lock(&data->mutex);
+		data->acked = true;
+		pthread_mutex_unlock(&data->mutex);
+	}
+}
+
+static void ufence_ack_set_bp_trigger(struct xe_eudebug_debugger *d,
+				      struct drm_xe_eudebug_event *e)
+{
+	struct drm_xe_eudebug_event_vm_bind_ufence *ef = (void *)e;
+	struct online_debug_data *data = d->data;
+
+	if (e->flags & DRM_XE_EUDEBUG_EVENT_CREATE) {
+		set_breakpoint_once(d, data);
+		xe_eudebug_ack_ufence(d->fd, ef);
+	}
+}
+
+
+/**
+ * SUBTEST: basic-breakpoint
+ * Functionality: EU attention event
+ * Description:
+ *	Check whether KMD sends attention events
+ *	for workload in debug mode stopped on breakpoint.
+ *
+ * SUBTEST: breakpoint-not-in-debug-mode
+ * Functionality: EU attention event
+ * Description:
+ *	Check whether KMD resets the GPU when it spots
+ *	an attention coming from workload not in debug mode.
+ *
+ * SUBTEST: stopped-thread
+ * Functionality: EU attention event
+ * Description:
+ *	Hits breakpoint on runalone workload and
+ *	reads attention for fixed time.
+ *
+ * SUBTEST: resume-%s
+ * Functionality: EU control
+ * Description:
+ *	Workload stopped on a breakpoint is resumed
+ *	with granularity of %arg[1].
+ *
+ *
+ * arg[1]:
+ *
+ * @one:	one thread
+ * @dss:	threads running on one subslice
+ */
+static void test_basic_online(int fd, struct drm_xe_engine_class_instance *hwe, uint64_t flags)
+{
+	struct xe_eudebug_session *s;
+
+	s = online_session_create(fd, hwe, flags, NULL);
+
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM, vm_open_trigger);
+	online_add_attention_triggers(s, eu_attention_resume_trigger);
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+					ufence_ack_trigger);
+
+
+	xe_eudebug_session_run(s);
+	online_session_check(s);
+
+	online_session_destroy(s);
+}
+
+/**
+ * SUBTEST: set-breakpoint
+ * Functionality: dynamic breakpoint
+ * Description:
+ *	Checks for attention after setting a dynamic breakpoint in the ufence event.
+ *
+ * SUBTEST: set-breakpoint-faultable
+ * Functionality: dynamic breakpoint with FAULTABLE_VM
+ * Description:
+ *	Faultable variation of test set-breakpoint.
+ */
+
+static void test_set_breakpoint_online(int fd, struct drm_xe_engine_class_instance *hwe, uint64_t flags)
+{
+	struct xe_eudebug_session *s;
+
+	igt_require(!(flags & FAULTABLE_VM) || !xe_supports_faults(fd));
+
+	s = online_session_create(fd, hwe, flags, NULL);
+
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE,
+					exec_queue_trigger);
+	online_add_debug_data_triggers(s);
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+					ufence_ack_set_bp_trigger);
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EU_ATTENTION,
+					eu_attention_resume_trigger);
+
+	xe_eudebug_session_run(s);
+	online_session_check(s);
+
+	online_session_destroy(s);
+}
+
+/**
+ * SUBTEST: set-breakpoint-sigint-debugger
+ * Functionality: SIGINT
+ * Description:
+ *	A variant of set-breakpoint that sends SIGINT to the debugger thread with random timing
+ *	and checks if nothing breaks, exercising the scenario multiple times.
+ */
+static void test_set_breakpoint_online_sigint_debugger(int fd,
+						       struct drm_xe_engine_class_instance *hwe,
+						       uint64_t flags)
+{
+	struct xe_eudebug_session *s;
+	struct timespec ts = { };
+	int loop_count = 0;
+	uint64_t sleep_time;
+	uint64_t set_breakpoint_time;
+	uint64_t max_sleep_time;
+	uint64_t events_max = 0;
+	int sigints_during_test = 0;
+
+	/*
+	 * Measure the average time required for basic set-breakpoint variant,
+	 * so sleep_time range is correct.
+	 */
+	igt_nsec_elapsed(&ts);
+	for (int i = 0; i < 10; i++)
+		test_set_breakpoint_online(fd, hwe, SHADER_NOP | TRIGGER_UFENCE_SET_BREAKPOINT);
+	set_breakpoint_time = igt_nsec_elapsed(&ts) / (NSEC_PER_MSEC / USEC_PER_MSEC) / 10;
+	igt_info("Average set-breakpoint execution time: %" PRIu64 " us\n", set_breakpoint_time);
+	max_sleep_time = set_breakpoint_time * 11 / 10;
+	igt_info("Maximum sleep_time: %" PRIu64 " us\n", max_sleep_time);
+
+	/* Skip checking canaries as they can be invalid due to signal timing */
+	flags |= DO_NOT_EXPECT_CANARIES;
+
+	ts = (struct timespec) { };
+	igt_nsec_elapsed(&ts);
+
+	while (igt_seconds_elapsed(&ts) < 60) {
+		uint64_t event_count;
+
+		sleep_time = rand() % max_sleep_time;
+		igt_debug("Loop %d: SIGINT after %" PRIu64 " us\n", loop_count, sleep_time);
+
+		s = online_session_create(fd, hwe, flags, NULL);
+
+		s->client->allow_dead_client = true;
+
+		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE,
+						exec_queue_trigger);
+		online_add_debug_data_triggers(s);
+		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+						ufence_ack_set_bp_trigger);
+		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EU_ATTENTION,
+						eu_attention_resume_trigger);
+		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
+						online_debug_data_trigger);
+
+
+		igt_assert_eq(xe_eudebug_debugger_attach(s->debugger, s->client), 0);
+		xe_eudebug_debugger_start_worker(s->debugger);
+		igt_assert_eq(READ_ONCE(s->debugger->event_count), 0);
+		xe_eudebug_client_start(s->client);
+
+		/* Sample max events without SIGINT */
+		if (!loop_count++)
+			xe_eudebug_client_wait_done(s->client);
+		else
+			usleep(sleep_time);
+
+		event_count = READ_ONCE(s->debugger->event_count);
+		if (event_count > events_max)
+			events_max = event_count;
+		else if (event_count > 0 && event_count < events_max)
+			sigints_during_test++;
+
+		/*
+		 * Issue some SIGTERM signals in quick succession before SIGINT
+		 * to raise the odds of hitting the ioctl
+		 */
+		for (int i = 0; i < SIGTERM_COUNT; i++) {
+			xe_eudebug_debugger_kill(s->debugger, SIGTERM);
+			usleep(rand() % 1000);
+		}
+		xe_eudebug_debugger_kill(s->debugger, SIGINT);
+		/* Don't close debugger fd before it dies */
+		while (!s->debugger->handled_sigint)
+			usleep(1000);
+		close(s->debugger->fd);
+
+		igt_assert_eq(READ_ONCE(s->debugger->worker_state), DEBUGGER_WORKER_RUNNING);
+		WRITE_ONCE(s->debugger->worker_state, DEBUGGER_WORKER_SHOULD_QUIT);
+
+		xe_eudebug_client_wait_done(s->client);
+
+		xe_eudebug_event_log_print(s->debugger->log, true);
+		xe_eudebug_event_log_print(s->client->log, true);
+
+		online_session_destroy(s);
+	}
+
+	igt_info("%d correctly timed SIGINTs in %d loops\n", sigints_during_test, loop_count);
+	igt_assert_lt(0, sigints_during_test);
+}
+
+
+/**
+ * SUBTEST: preempt-breakpoint
+ * Functionality: EUdebug preemption timeout
+ * Description:
+ *	Verify that eu debugger disables preemption timeout to
+ *	prevent reset of workload stopped on breakpoint.
+ */
+static void test_preemption(int fd, struct drm_xe_engine_class_instance *hwe)
+{
+	uint64_t flags = SHADER_BREAKPOINT | TRIGGER_RESUME_DELAYED;
+	struct xe_eudebug_session *s;
+	struct online_debug_data *data;
+	struct online_debug_data *other_data;
+	struct xe_eudebug_client *other;
+
+	s = online_session_create(fd, hwe, flags, NULL);
+	data = s->priv;
+	other_data = online_debug_data_create(fd, hwe, SHADER_NOP);
+	other = xe_eudebug_client_create(fd, run_online_client, other_data);
+
+	online_add_attention_triggers(s, eu_attention_resume_trigger);
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+					ufence_ack_trigger);
+
+	xe_eudebug_session_start(s);
+	sleep(1); /* make sure s->client starts first */
+	xe_eudebug_client_start(other);
+
+	xe_eudebug_session_finish(s);
+	xe_eudebug_client_wait_done(other);
+
+	igt_assert_f(data->last_eu_control_seqno != 0,
+		     "Workload with breakpoint has ended without resume!\n");
+
+	xe_eudebug_client_destroy(other);
+	online_session_destroy(s);
+	online_debug_data_destroy(other_data);
+}
+
+/*
+ * A job of another client, run on its own drm fd next to a workload the
+ * debugger holds on a breakpoint.
+ */
+struct other_job {
+	int fd;
+	uint32_t vm;
+	uint32_t exec_queue;
+	uint32_t bo;
+	uint64_t addr;
+	uint64_t size;
+	uint32_t *map;
+	bool lr;
+	struct drm_xe_sync sync;
+	uint64_t *ufence;
+	uint64_t *exec_ufence;
+	pthread_t thread;
+	int err;
+	uint64_t ns;
+	struct timespec done;
+};
+
+#define OTHER_JOB_TIMEOUT_S	30
+/* The gpu writes the exec user fence, so it lives in the bo, after the batch */
+#define OTHER_JOB_UFENCE_OFFSET	0x100
+
+
+/*
+ * The debugger checks the held workload this long after it stopped: past the
+ * kernel's 5 s limit for suspending a queue, and before the resume at
+ * MAX_PREEMPT_TIMEOUT + 1 s.
+ */
+#define HELD_CHECK_S	7ull
+
+
+/**
+ * SUBTEST: reset-with-attention
+ * Functionality: EUdebug preemption timeout
+ * Description:
+ *	Check whether GPU is usable after resetting with attention raised
+ *	(stopped on breakpoint) by running the same workload again.
+ */
+static void test_reset_with_attention_online(int fd, struct drm_xe_engine_class_instance *hwe,
+					     uint64_t flags)
+{
+	struct xe_eudebug_session *s1, *s2;
+	struct online_debug_data *data;
+
+	data = online_debug_data_create(fd, hwe, flags);
+	s1 = xe_eudebug_session_create(fd, run_online_client, NULL, data);
+
+	xe_eudebug_debugger_add_trigger(s1->debugger, DRM_XE_EUDEBUG_EVENT_EU_ATTENTION,
+					eu_attention_reset_trigger);
+	xe_eudebug_debugger_add_trigger(s1->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+					ufence_ack_trigger);
+
+	xe_eudebug_session_run(s1);
+	xe_eudebug_session_destroy(s1);
+
+	s2 = xe_eudebug_session_create(fd, run_online_client, NULL, data);
+	xe_eudebug_debugger_add_trigger(s2->debugger, DRM_XE_EUDEBUG_EVENT_EU_ATTENTION,
+					eu_attention_resume_trigger);
+	xe_eudebug_debugger_add_trigger(s2->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+					ufence_ack_trigger);
+
+	xe_eudebug_session_run(s2);
+
+	online_session_check(s2);
+
+	xe_eudebug_session_destroy(s2);
+	online_debug_data_destroy(data);
+}
+
+static int wait_for_exception(struct online_debug_data *data, int timeout)
+{
+	int ret = -ETIMEDOUT;
+
+	igt_for_milliseconds(timeout) {
+		pthread_mutex_lock(&data->mutex);
+		if ((data->exception_arrived.tv_sec |
+		     data->exception_arrived.tv_nsec) != 0)
+			ret = 0;
+		pthread_mutex_unlock(&data->mutex);
+
+		if (!ret)
+			break;
+		usleep(1000);
+	}
+
+	return ret;
+}
+
+/* Session work: interrupt all threads, then end the loop once the exception arrived */
+static void online_interrupt_all_end_loop_work(struct xe_eudebug_session *s)
+{
+	struct online_debug_data *data = s->priv;
+
+	online_interrupt_all_work(s);
+
+	/* Mainly for negative testcase, try to terminate cleanly when exception did not arrive. */
+	if (wait_for_exception(data, STARTUP_TIMEOUT_MS))
+		set_steering_flag(data, STEERING_END_LOOP);
+}
+
+/**
+ * SUBTEST: interrupt-all
+ * Functionality: EU control
+ * Description:
+ *	Schedules EU workload which should last about a few seconds, then
+ *	interrupts all threads, checks whether attention event came, and
+ *	resumes stopped threads back.
+ *
+ * SUBTEST: interrupt-all-set-breakpoint
+ * Functionality: dynamic breakpoint
+ * Description:
+ *	Schedules EU workload which should last about a few seconds, then
+ *	interrupts all threads, once attention event come it sets breakpoint on
+ *	the very next instruction and resumes stopped threads back. It expects
+ *	that every thread hits the breakpoint.
+ *
+ * SUBTEST: interrupt-all-set-breakpoint-faultable
+ * Functionality: dynamic breakpoint with FAULTABLE_VM
+ * Description:
+ *	Faultable variation of test interrupt-all-set-breakpoint.
+ */
+static void test_interrupt_all(int fd, struct drm_xe_engine_class_instance *hwe, uint64_t flags)
+{
+	struct xe_eudebug_session *s;
+
+	igt_require(!(flags & FAULTABLE_VM) || !xe_supports_faults(fd));
+
+	s = online_session_create(fd, hwe, flags, online_interrupt_all_end_loop_work);
+
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE,
+					exec_queue_trigger);
+	online_add_attention_triggers(s, eu_attention_resume_trigger);
+	online_add_debug_data_triggers(s);
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+					ufence_ack_trigger);
+
+	xe_eudebug_session_run(s);
+
+	online_session_check(s);
+
+	online_session_destroy(s);
+}
+
+static void reset_debugger_log(struct xe_eudebug_debugger *d)
+{
+	/* Don't pull the rug out from under an active debugger */
+	igt_assert(d->target_pid == 0);
+
+	xe_eudebug_event_log_reset(d->log);
+}
+
+
+/**
+ * SUBTEST: tdctl-parameters
+ * Functionality: EU control
+ * Description:
+ *	Schedules EU workload which should last about a few seconds, then
+ *	checks negative scenarios of EU_THREADS ioctl usage, interrupts all threads,
+ *	checks whether attention event came, and resumes stopped threads back.
+ */
+static void test_tdctl_parameters(int fd, struct drm_xe_engine_class_instance *hwe, uint64_t flags)
+{
+	struct xe_eudebug_session *s;
+	struct online_debug_data *data;
+	uint32_t random_command;
+	uint32_t bitmask_size = query_attention_bitmask_size(fd, hwe->gt_id);
+	uint8_t *attention_bitmask = malloc(bitmask_size * sizeof(uint8_t));
+
+	igt_assert(attention_bitmask);
+
+	s = online_session_create(fd, hwe, flags, NULL);
+	data = s->priv;
+
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE,
+					exec_queue_trigger);
+	online_add_attention_triggers(s, eu_attention_resume_trigger);
+	online_add_debug_data_triggers(s);
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+					ufence_ack_trigger);
+
+	xe_eudebug_session_start(s);
+
+	wait_for_workload_start(data);
+
+	pthread_mutex_lock(&data->mutex);
+	igt_assert(data->exec_queue_handle != -1);
+	igt_assert(data->lrc_handle != -1);
+
+	/* fail on invalid lrc_handle */
+	igt_assert(__eu_ctl(s->debugger->fd,
+			    data->exec_queue_handle, data->lrc_handle + 1,
+			    attention_bitmask, &bitmask_size,
+			    DRM_XE_EUDEBUG_EU_CONTROL_CMD_INTERRUPT_ALL, NULL) == -EINVAL);
+
+	/* fail on invalid exec_queue_handle */
+	igt_assert(__eu_ctl(s->debugger->fd,
+			    data->exec_queue_handle + 1, data->lrc_handle,
+			    attention_bitmask, &bitmask_size,
+			    DRM_XE_EUDEBUG_EU_CONTROL_CMD_INTERRUPT_ALL, NULL) == -EINVAL);
+
+	/*
+	 * bitmask size must be aligned to sizeof(u32) for all commands
+	 * and be zero for interrupt all
+	 */
+	bitmask_size = sizeof(uint32_t) - 1;
+	igt_assert(__eu_ctl(s->debugger->fd,
+			    data->exec_queue_handle, data->lrc_handle,
+			    attention_bitmask, &bitmask_size,
+			    DRM_XE_EUDEBUG_EU_CONTROL_CMD_STOPPED, NULL) == -EINVAL);
+	bitmask_size = 0;
+
+	/* fail on invalid command */
+	random_command = random() | (DRM_XE_EUDEBUG_EU_CONTROL_CMD_RESUME + 1);
+	igt_assert(__eu_ctl(s->debugger->fd,
+			    data->exec_queue_handle, data->lrc_handle,
+			    attention_bitmask, &bitmask_size, random_command, NULL) == -EINVAL);
+
+	free(attention_bitmask);
+
+	eu_ctl_interrupt_all(s->debugger->fd,
+			     data->exec_queue_handle, data->lrc_handle);
+	pthread_mutex_unlock(&data->mutex);
+
+	xe_eudebug_session_finish(s);
+
+	xe_eudebug_event_log_print(s->debugger->log, true);
+	xe_eudebug_event_log_print(s->client->log, true);
+
+	online_session_check(s);
+
+	online_session_destroy(s);
+}
+
+static void eu_debugger_detach_trigger(struct xe_eudebug_debugger *d,
+				       struct drm_xe_eudebug_event *event)
+{
+	struct online_debug_data *data = d->data;
+	uint64_t c_pid;
+	int ret, c_fd;
+
+	c_pid = d->target_pid;
+	c_fd = d->target_fd;
+
+	/* Reset VM data so the re-triggered VM open handler works properly */
+	data->vm_fd = -1;
+
+	xe_eudebug_debugger_detach(d);
+
+	/* Let the KMD scan function notice unhandled EU attention */
+	if (!(data->flags & SHADER_N_NOOP_BREAKPOINT))
+		sleep(1);
+
+	/*
+	 * New session that is created by EU debugger on reconnect restarts
+	 * seqno, causing isses with log sorting. To avoid that, create
+	 * a new event log.
+	 */
+	reset_debugger_log(d);
+
+	/* interrupt-reconnect:
+	* 1st eudebug will disconnect causing GT reset.
+	* When 2nd eudebug is connected client exits.
+	*
+	* Discovery process (2nd eudebug) in KMD blocks
+	* client exit. This will result in full set of
+	* create events.
+	* However as soon as discovery is done, client will
+	* exit and there will be destroy events in the queue.
+	*
+	* Our test framework reads events one by one and
+	* can perform dedicated action.
+	* For interrupt-reconnect for the second debugger remove
+	* triggers that are performing actions as we know the
+	* resources may be already removed.
+	*/
+	xe_eudebug_debugger_remove_trigger(d, DRM_XE_EUDEBUG_EVENT_VM, vm_open_trigger);
+
+	ret = __xe_eudebug_connect(d->master_fd, c_fd, c_pid, 0);
+	igt_assert(ret >= 0);
+	d->fd = ret;
+	d->target_pid = c_pid;
+	d->target_fd = c_fd;
+
+	/* Let the discovery worker discover resources */
+	sleep(2);
+
+	if (!(data->flags & SHADER_N_NOOP_BREAKPOINT))
+		xe_eudebug_debugger_signal_stage(d, DEBUGGER_REATTACHED);
+}
+
+/**
+ * SUBTEST: interrupt-reconnect
+ * Functionality: reopen connection
+ * Description:
+ *	Schedules EU workload which should last about a few seconds,
+ *	interrupts all threads and detaches debugger when attention is
+ *	raised. The test checks if KMD resets the workload when there's
+ *	no debugger attached and does the event playback on discovery.
+ */
+static void test_interrupt_reconnect(int fd, struct drm_xe_engine_class_instance *hwe, uint64_t flags)
+{
+	struct drm_xe_eudebug_event *e = NULL;
+	struct xe_eudebug_session *s;
+
+	s = online_session_create(fd, hwe, flags, online_interrupt_all_work);
+
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE,
+					exec_queue_trigger);
+	online_add_attention_triggers(s, eu_debugger_detach_trigger);
+	online_add_debug_data_triggers(s);
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+					ufence_ack_trigger);
+
+	xe_eudebug_session_run(s);
+
+	xe_eudebug_session_check(s, true, XE_EUDEBUG_FILTER_EVENT_VM_BIND |
+					  XE_EUDEBUG_FILTER_EVENT_VM_BIND_OP_DEBUG_DATA |
+					  XE_EUDEBUG_FILTER_EVENT_VM_BIND_UFENCE);
+
+	/* We expect workload reset, so no attention should be raised */
+	xe_eudebug_for_each_event(e, s->debugger->log)
+		igt_assert(e->type != DRM_XE_EUDEBUG_EVENT_EU_ATTENTION);
+
+	online_session_destroy(s);
+}
+
+/**
+ * SUBTEST: single-step
+ * Functionality: EU control
+ * Description:
+ *	Schedules EU workload with 16 nops after breakpoint, then single-steps
+ *	through the shader, advances all threads each step, checking if all
+ *	threads advanced every step.
+ *
+ * SUBTEST: single-step-one
+ * Functionality: EU control
+ * Description:
+ *	Schedules EU workload with 16 nops after breakpoint, then single-steps
+ *	through the shader, advances one thread each step, checking if one
+ *	thread advanced every step. Due to the time constraint, only first two
+ *	shader instructions after breakpoint are validated.
+ */
+static void test_single_step(int fd, struct drm_xe_engine_class_instance *hwe, uint64_t flags)
+{
+	struct xe_eudebug_session *s;
+
+	if (flags & TRIGGER_RESUME_SINGLE_WALK)
+		igt_require_f(intel_gen(intel_get_drm_devid(fd)) < 35,
+			      "single-step-one is not yet ready for this platform.\n");
+
+	s = online_session_create(fd, hwe, flags, NULL);
+
+	online_add_attention_triggers(s, eu_attention_resume_single_step_trigger);
+	online_add_debug_data_triggers(s);
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+					ufence_ack_trigger);
+
+
+	xe_eudebug_session_run(s);
+	online_session_check(s);
+	online_session_destroy(s);
+}
+
+static void eu_debugger_ndetach_trigger(struct xe_eudebug_debugger *d,
+					struct drm_xe_eudebug_event *event)
+{
+	struct online_debug_data *data = d->data;
+
+	if (data->debugger_detach_count < (SHADER_LOOP_N - 1)) {
+		eu_debugger_detach_trigger(d, event);
+		data->debugger_detach_count++;
+	} else {
+		igt_debug("Reached Nth breakpoint hence preventing the debugger detach\n");
+	}
+}
+
+/**
+ * SUBTEST: debugger-reopen
+ * Functionality: reopen connection
+ * Description:
+ *	Check whether the debugger is able to reopen the connection and
+ *	capture the events of already running client.
+ */
+static void test_debugger_reopen(int fd, struct drm_xe_engine_class_instance *hwe, uint64_t flags)
+{
+	struct online_debug_data *data;
+	struct xe_eudebug_session *s;
+
+	s = online_session_create(fd, hwe, flags, NULL);
+	data = s->priv;
+
+	online_add_attention_triggers(s, eu_attention_resume_trigger);
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EU_ATTENTION,
+					eu_debugger_ndetach_trigger);
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+					ufence_ack_trigger);
+
+
+	xe_eudebug_session_run(s);
+
+	igt_assert_f(data->debugger_detach_count > 0, "Expected debugger to detach at least once\n");
+
+	online_session_destroy(s);
+}
+
+
+#define is_compute_on_gt(__e, __gt) (((__e)->engine_class == DRM_XE_ENGINE_CLASS_RENDER || \
+				      (__e)->engine_class == DRM_XE_ENGINE_CLASS_COMPUTE) && \
+				      (__e)->gt_id == (__gt))
+
+struct xe_engine_list_entry {
+	struct igt_list_head link;
+	struct drm_xe_engine_class_instance *hwe;
+};
+
+#define MAX_TILES	2
+
+
+static struct drm_xe_engine_class_instance *pick_compute(int fd, int gt)
+{
+	struct drm_xe_engine_class_instance *hwe;
+	int count = 0;
+
+	xe_for_each_engine(fd, hwe)
+		if (is_compute_on_gt(hwe, gt))
+			count++;
+
+	xe_for_each_engine(fd, hwe)
+		if (is_compute_on_gt(hwe, gt) && rand() % count-- == 0)
+			return hwe;
+
+	return NULL;
+}
+
+
+#define test_gt_render_or_compute(t, fd, __hwe) \
+	igt_subtest_with_dynamic(t) \
+		for (int gt = 0; (__hwe = pick_compute(fd, gt)); gt++) \
+			igt_dynamic_f("%s%d", xe_engine_class_string(__hwe->engine_class), \
+				      hwe->engine_instance)
+
+
+int igt_main()
+{
+	struct drm_xe_engine_class_instance *hwe;
+	bool was_enabled;
+	int fd;
+
+	igt_fixture() {
+		fd = drm_open_driver(DRIVER_XE);
+		igt_require_f(!xe_supports_faults(fd), "eudebug needs fault mode vms\n");
+		intel_allocator_multiprocess_start();
+		igt_srandom();
+		was_enabled = xe_eudebug_enable(fd, true);
+	}
+
+	test_gt_render_or_compute("basic-breakpoint", fd, hwe)
+		test_basic_online(fd, hwe, SHADER_BREAKPOINT);
+
+	test_gt_render_or_compute("preempt-breakpoint", fd, hwe)
+		test_preemption(fd, hwe);
+
+	test_gt_render_or_compute("set-breakpoint", fd, hwe)
+		test_set_breakpoint_online(fd, hwe, SHADER_NOP | TRIGGER_UFENCE_SET_BREAKPOINT);
+
+	test_gt_render_or_compute("set-breakpoint-faultable", fd, hwe)
+		test_set_breakpoint_online(fd, hwe,
+					   SHADER_NOP | TRIGGER_UFENCE_SET_BREAKPOINT | FAULTABLE_VM);
+
+	test_gt_render_or_compute("set-breakpoint-sigint-debugger", fd, hwe)
+		test_set_breakpoint_online_sigint_debugger(fd, hwe,
+							   SHADER_NOP | TRIGGER_UFENCE_SET_BREAKPOINT);
+
+	test_gt_render_or_compute("breakpoint-not-in-debug-mode", fd, hwe)
+		test_basic_online(fd, hwe, SHADER_BREAKPOINT | DISABLE_DEBUG_MODE);
+
+	test_gt_render_or_compute("stopped-thread", fd, hwe)
+		test_basic_online(fd, hwe, SHADER_BREAKPOINT | TRIGGER_RESUME_DELAYED);
+
+	test_gt_render_or_compute("resume-one", fd, hwe)
+		test_basic_online(fd, hwe, SHADER_BREAKPOINT | TRIGGER_RESUME_ONE);
+
+	test_gt_render_or_compute("resume-dss", fd, hwe)
+		test_basic_online(fd, hwe, SHADER_BREAKPOINT | TRIGGER_RESUME_DSS);
+
+	test_gt_render_or_compute("interrupt-all", fd, hwe)
+		test_interrupt_all(fd, hwe, SHADER_LOOP);
+
+	test_gt_render_or_compute("interrupt-all-set-breakpoint", fd, hwe)
+		test_interrupt_all(fd, hwe, SHADER_LOOP | TRIGGER_RESUME_SET_BP);
+
+	test_gt_render_or_compute("interrupt-all-set-breakpoint-faultable", fd, hwe)
+		test_interrupt_all(fd, hwe, SHADER_LOOP | TRIGGER_RESUME_SET_BP | FAULTABLE_VM);
+
+	test_gt_render_or_compute("tdctl-parameters", fd, hwe)
+		test_tdctl_parameters(fd, hwe, SHADER_LOOP);
+
+	test_gt_render_or_compute("reset-with-attention", fd, hwe)
+		test_reset_with_attention_online(fd, hwe, SHADER_BREAKPOINT);
+
+	test_gt_render_or_compute("interrupt-reconnect", fd, hwe)
+		test_interrupt_reconnect(fd, hwe, SHADER_LOOP | TRIGGER_RECONNECT);
+
+	test_gt_render_or_compute("single-step", fd, hwe)
+		test_single_step(fd, hwe, SHADER_SINGLE_STEP | SIP_SINGLE_STEP |
+				 TRIGGER_RESUME_PARALLEL_WALK);
+
+	test_gt_render_or_compute("single-step-one", fd, hwe)
+		test_single_step(fd, hwe, SHADER_SINGLE_STEP | SIP_SINGLE_STEP |
+				 TRIGGER_RESUME_SINGLE_WALK);
+
+	test_gt_render_or_compute("debugger-reopen", fd, hwe)
+		test_debugger_reopen(fd, hwe, SHADER_N_NOOP_BREAKPOINT);
+
+	igt_fixture() {
+		xe_eudebug_enable(fd, was_enabled);
+
+		intel_allocator_multiprocess_stop();
+		drm_close_driver(fd);
+	}
+}
