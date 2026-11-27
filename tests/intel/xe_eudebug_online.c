@@ -1745,6 +1745,153 @@ static void ufence_ack_set_bp_trigger(struct xe_eudebug_debugger *d,
 	}
 }
 
+static uint32_t attn_to_sr0_0(struct online_debug_data *data, int att_nr)
+{
+	uint32_t tid, eu, dss, sl, ss;
+	bool extended = data->num_threads_per_eu > 8;
+
+	/* Calculate dss/eu/tid from attention number, Bspec: 56831, 73459. */
+	/* Return sr0_0 register corresponding fields, Bspec: 56623. */
+	tid = (att_nr & 7) | (extended ? (att_nr & 64) >> 3 : 0);
+	eu = (att_nr >> 3) & 7;
+	dss = att_nr >> (extended ? 7 : 6);
+	ss = dss % data->max_subslices_per_slice;
+	sl = dss / data->max_subslices_per_slice;
+	return tid + (eu << 4) + (ss << 8) + (sl << (extended ? 14 : 11));
+}
+
+static uint32_t get_thread_id_from_pagefault_addr(struct online_debug_data *data, uint64_t addr)
+{
+	igt_debug("%s(): pagefault_address: 0x%016" PRIx64 ", Offset: 0x%016llx, ID: %llu. Thread count %u\n",
+		  __func__, addr,
+		  addr - BAD_OFFSET, ((addr - BAD_OFFSET) >> data->pagefault_address_step),
+		  data->thread_count);
+	return (uint32_t)((addr - BAD_OFFSET) >> data->pagefault_address_step);
+}
+
+/*
+ * Whether the debugger connection has hung up, which it does once the
+ * client is gone. Events still queued then get delivered, but the vm
+ * behind them can no longer be accessed.
+ */
+static bool debugger_target_gone(struct xe_eudebug_debugger *d)
+{
+	struct pollfd p = { .fd = d->fd, .events = POLLIN };
+
+	return poll(&p, 1, 0) == 1 && (p.revents & POLLHUP);
+}
+
+static void pagefault_trigger(struct xe_eudebug_debugger *d,
+			      struct drm_xe_eudebug_event *e)
+{
+	struct drm_xe_eudebug_event_pagefault *pf = igt_container_of(e, pf, base);
+	struct online_debug_data *data = d->data;
+	uint32_t attn_size = pf->bitmask_size / 3;
+	int attn_size_as_u32 = attn_size / sizeof(uint32_t);
+	uint32_t *ptr = (uint32_t *) pf->bitmask;
+	uint32_t *ptrs[3] = {ptr, ptr + attn_size_as_u32, ptr + 2 * attn_size_as_u32};
+	const char * const name[3] = {"before", "after", "resolved"};
+	int threads[3], pagefault_threads, idx;
+	uint32_t sr0_0, offset;
+
+	for (idx = 0; idx < 3; idx++)
+		threads[idx] = igt_bitmap_hweight(ptrs[idx], attn_size * 8);
+
+	pagefault_threads = eu_attentions_xor_count(ptrs[1], ptrs[2], attn_size);
+
+	igt_debug("EVENT[%llu] pagefault; threads[before=%d, after=%d, "
+		  "resolved=%d, pagefault=%d] "
+		  "exec_queue[%llu], lrc[%llu], bitmask_size[%d], "
+		  "pagefault_address[0x%llx]\n",
+		  pf->base.seqno, threads[0], threads[1], threads[2],
+		  pagefault_threads, pf->exec_queue_handle,
+		  pf->lrc_handle, pf->bitmask_size,
+		  pf->pagefault_address);
+
+	for (idx = 0; idx < 3; idx++) {
+		igt_debug("=== Attentions %s ===\n", name[idx]);
+
+		for (uint32_t i = 0; i < attn_size_as_u32; i += 2)
+			igt_debug("bitmask[%d] = 0x%08x%08x\n", i / 2,
+				  ptrs[idx][i], ptrs[idx][i + 1]);
+	}
+
+	/* The tracked variants count sip entries in the shader instead. */
+	for (uint32_t i = 0; !data->pf_tracked && i < data->thread_count; i++) {
+		offset = get_thread_space_address(data, i);
+		igt_for_milliseconds(1) {
+			if (pread(data->vm_fd, &sr0_0, sizeof(sr0_0),
+				  data->target_offset + offset) != sizeof(sr0_0)) {
+				igt_assert_f(debugger_target_gone(d), "vm read failed: %m\n");
+				return;
+			}
+			/* ONE_OF_MANY testcase transfers sr0.0 register. Others write canary */
+			if (data->flags & SHADER_PAGEFAULT_ONE_OF_MANY) {
+				if (sr0_0) {
+					data->threads_in_sip++;
+					break;
+				}
+			} else if (data->flags & (SHADER_PAGEFAULT_READ |
+						  SHADER_PAGEFAULT_WRITE |
+						  SHADER_PAGEFAULT_STORM)) {
+				if (sr0_0 == SIP_CANARY) {
+					data->threads_in_sip++;
+					break;
+				}
+			}
+		}
+	}
+
+	if (!data->pf_tracked &&
+	    data->flags & (SHADER_PAGEFAULT_READ |
+			   SHADER_PAGEFAULT_WRITE |
+			   SHADER_PAGEFAULT_STORM))
+		data->threads_in_sip -= threads[0];
+
+	if (data->flags & SHADER_PAGEFAULT_STORM) {
+		uint64_t pf_addr_idx = get_thread_id_from_pagefault_addr(data,
+									 pf->pagefault_address);
+		igt_assert(pf_addr_idx < data->thread_count);
+	} else {
+		igt_assert_eq_u64(pf->pagefault_address, BAD_OFFSET);
+	}
+
+	if (!(data->flags & SHADER_PAGEFAULT_ONE_OF_MANY))
+		return;
+
+	offset = get_thread_space_address(data, data->pf_thread_number);
+
+	igt_for_milliseconds(500) {
+		if (pread(data->vm_fd, &sr0_0, sizeof(sr0_0),
+			  data->target_offset + offset) != sizeof(sr0_0)) {
+			igt_assert_f(debugger_target_gone(d), "vm read failed: %m\n");
+			return;
+		}
+		if (sr0_0)
+			break;
+		usleep(1000);
+	}
+	sr0_0 &= 0xffff; /* we need only thread coords */
+
+	for (uint32_t att_dw = 0; att_dw < attn_size_as_u32; att_dw++) {
+		uint32_t att_sr0_0, att_mask = ~ptrs[1][att_dw] & ptrs[2][att_dw];
+
+		for (int att_nr, att_bit = 0; att_bit < BITS_PER_TYPE(att_mask); ++att_bit) {
+			if (!(att_mask & (1ULL << att_bit)))
+				continue;
+			att_nr = 32 * att_dw + att_bit;
+			att_sr0_0 = attn_to_sr0_0(data, att_nr);
+			if (att_sr0_0 == sr0_0) {
+				igt_debug("Thread%d: matched pagefault, attn=%#x, sr0_0=%#x\n",
+					  data->pf_thread_number, att_nr, sr0_0);
+				++data->thread_hit_count;
+			} else {
+				igt_debug("Thread%d: unmatched pagefault, attn=%#x, th_sr0_0=%#x, attn_sr0_0=%#x\n",
+					  data->pf_thread_number, att_nr, sr0_0, att_sr0_0);
+			}
+		}
+	}
+}
 
 /**
  * SUBTEST: basic-breakpoint
@@ -1934,6 +2081,114 @@ static void test_set_breakpoint_online_sigint_debugger(int fd,
 	igt_assert_lt(0, sigints_during_test);
 }
 
+/**
+ * SUBTEST: pagefault-read
+ * Functionality: page faults
+ * Description:
+ *     Check whether KMD sends pagefault event for workload in debug mode that
+ *     triggers a read pagefault.
+ *
+ * SUBTEST: pagefault-write
+ * Functionality: page faults
+ * Description:
+ *     Check whether KMD sends pagefault event for workload in debug mode that
+ *     triggers a write pagefault.
+ *
+ * SUBTEST: svm-pagefault-read
+ * Functionality: page faults
+ * Description:
+ *     Check whether KMD sends pagefault event for workload in debug mode that
+ *     triggers a read pagefault on CPU mirrored address space (SVM).
+ *
+ * SUBTEST: svm-pagefault-write
+ * Functionality: page faults
+ * Description:
+ *     Check whether KMD sends pagefault event for workload in debug mode that
+ *     triggers a write pagefault on CPU mirrored address space (SVM).
+ *
+ * SUBTEST: pagefault-read-stress
+ * Functionality: page faults
+ * Description:
+ *     Check whether KMD sends read pagefault event for workload in debug mode
+ *     with many threads.
+ *     The workload fills the gpu with the largest thread groups as many times
+ *     over as ${IGT_PF_WAVES} says, or a default. ${IGT_PF_THREADS} sets the
+ *     number of thread groups directly.
+ *
+ * SUBTEST: pagefault-write-stress
+ * Functionality: page faults
+ * Description:
+ *     Check whether KMD sends write pagefault event for workload in debug mode
+ *     with many threads.
+ *     Sized like pagefault-read-stress.
+ *
+ * SUBTEST: pagefault-one-of-many
+ * Description:
+ *     Check whether read (EU thread's load instruction) pagefault memory
+ *     exception handling reports correct thread, if only one thread causes exception
+ *     and other threads are spinning.
+ *
+ * SUBTEST: pagefault-storm
+ * Description:
+ *     Every HW Thread shall trigger read fault at different 4k/16k address.
+ *     This shall force KMD to resolve each pagefault separately and may cause
+ *     congestion which will result in very low response.
+ *     Runs 16 threads, one per thread group, or as many as ${IGT_PF_THREADS}
+ *     says.
+ *     The address granularity is 4k or controlled by ${IGT_PF_ADDR_STEP} as bit
+ *     shift. For default 4k it is 12.
+ *
+ * SUBTEST: svm-pagefault-storm
+ * Description:
+ *     SVM variation of the pagefault-storm
+ */
+static void test_pagefault_online(int fd, struct drm_xe_engine_class_instance *hwe,
+				  uint64_t flags)
+{
+	struct xe_eudebug_session *s;
+	struct online_debug_data *data;
+
+	data = online_debug_data_create(fd, hwe, flags);
+	if (flags & SHADER_PAGEFAULT) {
+		data->thread_count = getenv_int("IGT_PF_THREADS", get_number_of_threads(data));
+		data->pagefault_address_step = getenv_int("IGT_PF_ADDR_STEP", 12);
+	}
+	if (flags & SHADER_PAGEFAULT_ONE_OF_MANY) {
+		uint32_t max_ss, max_sl;
+
+		data->flags |= DO_NOT_EXPECT_CANARIES;
+		data->pf_thread_number = getenv_int("IGT_PF_THREAD_NUMBER", 0);
+		data->num_threads_per_eu =
+			xe_hwconfig_lookup_value_u32(fd, INTEL_HWCONFIG_NUM_THREADS_PER_EU);
+
+		max_ss = xe_hwconfig_lookup_value_u32(fd, INTEL_HWCONFIG_MAX_SUBSLICE);
+		if (!max_ss)
+			max_ss = xe_hwconfig_lookup_value_u32(fd,
+				INTEL_HWCONFIG_MAX_DUAL_SUBSLICES_SUPPORTED);
+		max_sl = xe_hwconfig_lookup_value_u32(fd, INTEL_HWCONFIG_MAX_SLICES_SUPPORTED);
+		igt_debug("HWCONFIG: %d threads per EU, max %d (dual)subslices, max %d slices\n",
+			  data->num_threads_per_eu, max_ss, max_sl);
+		igt_assert(data->num_threads_per_eu && max_ss && max_sl);
+
+		data->max_subslices_per_slice = DIV_ROUND_UP(max_ss, max_sl);
+	}
+	s = xe_eudebug_session_create(fd, run_online_client, NULL, data);
+
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE,
+					exec_queue_trigger);
+	online_add_debug_data_triggers(s);
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+					ufence_ack_trigger);
+
+	online_add_attention_triggers(s, eu_attention_resume_trigger);
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_PAGEFAULT,
+					pagefault_trigger);
+
+	xe_eudebug_session_run(s);
+	online_session_check(s);
+
+	online_session_destroy(s);
+}
 
 /**
  * SUBTEST: preempt-breakpoint
@@ -2491,6 +2746,31 @@ int igt_main()
 
 	test_gt_render_or_compute("debugger-reopen", fd, hwe)
 		test_debugger_reopen(fd, hwe, SHADER_N_NOOP_BREAKPOINT);
+
+	test_gt_render_or_compute("pagefault-read", fd, hwe)
+		test_pagefault_online(fd, hwe, SHADER_PAGEFAULT_READ);
+
+	test_gt_render_or_compute("pagefault-write", fd, hwe)
+		test_pagefault_online(fd, hwe, SHADER_PAGEFAULT_WRITE);
+
+	test_gt_render_or_compute("svm-pagefault-read", fd, hwe)
+		test_pagefault_online(fd, hwe, SHADER_PAGEFAULT_READ | CPU_ADDR_MIRROR_VM);
+
+	test_gt_render_or_compute("svm-pagefault-write", fd, hwe)
+		test_pagefault_online(fd, hwe, SHADER_PAGEFAULT_WRITE | CPU_ADDR_MIRROR_VM);
+
+	test_gt_render_or_compute("pagefault-read-stress", fd, hwe)
+		test_pagefault_online(fd, hwe,
+				      SHADER_PAGEFAULT_READ | PAGEFAULT_STRESS_TEST);
+	test_gt_render_or_compute("pagefault-write-stress", fd, hwe)
+		test_pagefault_online(fd, hwe,
+				      SHADER_PAGEFAULT_WRITE | PAGEFAULT_STRESS_TEST);
+	test_gt_render_or_compute("pagefault-one-of-many", fd, hwe)
+		test_pagefault_online(fd, hwe, SHADER_PAGEFAULT_ONE_OF_MANY);
+	test_gt_render_or_compute("pagefault-storm", fd, hwe)
+		test_pagefault_online(fd, hwe, SHADER_PAGEFAULT_STORM);
+	test_gt_render_or_compute("svm-pagefault-storm", fd, hwe)
+		test_pagefault_online(fd, hwe, SHADER_PAGEFAULT_STORM | CPU_ADDR_MIRROR_VM);
 
 	igt_fixture() {
 		xe_eudebug_enable(fd, was_enabled);
