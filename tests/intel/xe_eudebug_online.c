@@ -344,6 +344,20 @@ static int get_number_of_threads(struct online_debug_data *data)
 	return 512;
 }
 
+static int caching_get_instruction_count(struct online_debug_data *data)
+{
+	uint64_t memory;
+
+	igt_assert(data->flags & (SHADER_CACHING_SRAM | SHADER_CACHING_VRAM));
+
+	if (data->flags & SHADER_CACHING_SRAM)
+		memory = system_memory(data->drm_fd);
+	else
+		memory = vram_memory(data->drm_fd, 0);
+
+	/* each instruction writes to given y offset */
+	return (2 * xe_min_page_size(data->drm_fd, memory)) / surface_dimensions(data->thread_count).x;
+}
 
 /**
  * emit_shader_pagefault_one_of_many:
@@ -638,6 +652,19 @@ static int __eu_ctl(int debugfd,
 	return 0;
 }
 
+static int __eu_ctl_from_event(int debugfd, struct drm_xe_eudebug_event *e, uint32_t cmd,
+			       uint64_t *seqno)
+{
+	switch (e->type) {
+	case DRM_XE_EUDEBUG_EVENT_EU_ATTENTION: {
+		struct drm_xe_eudebug_event_eu_attention *at = igt_container_of(e, at, base);
+
+		return __eu_ctl(debugfd, at->exec_queue_handle, at->lrc_handle,
+				at->bitmask, &at->bitmask_size, cmd, seqno);
+	}
+	}
+	igt_assert_f(0, "%s: unsupported event type: %d\n", __func__, e->type);
+}
 
 static uint64_t eu_ctl(int debugfd,
 		       uint64_t exec_queue, uint64_t lrc,
@@ -939,6 +966,18 @@ static int get_stepped_threads_count(struct online_debug_data *data, int threads
 	return count;
 }
 
+static void save_first_exception_trigger(struct xe_eudebug_debugger *d,
+					 struct drm_xe_eudebug_event *e)
+{
+	struct online_debug_data *data = d->data;
+
+	pthread_mutex_lock(&data->mutex);
+	if (!data->exception_event) {
+		igt_gettime(&data->exception_arrived);
+		data->exception_event = igt_memdup(e, e->len);
+	}
+	pthread_mutex_unlock(&data->mutex);
+}
 
 static void set_steering_flag(struct online_debug_data *data, uint32_t val)
 {
@@ -1190,7 +1229,138 @@ static void online_debug_data_trigger(struct xe_eudebug_debugger *d, struct drm_
 	}
 	pthread_mutex_unlock(&data->mutex);
 }
+static void
+overwrite_immediate_value_in_common_target_write(struct online_debug_data *data, uint64_t addr,
+						 uint32_t old_val, uint32_t new_val)
+{
+	uint32_t instr[4], instr_size = sizeof(instr), val, vals_changed = 0;
+	int imm_offset = 96;
 
+	for (uint64_t end = addr + data->aip_step; addr + instr_size <= end; addr += instr_size) {
+		vm_read(data->vm_fd, instr, instr_size, addr);
+		val = get_bitfield(instr, imm_offset + 31, imm_offset);
+		if (val != old_val)
+			continue;
+		set_bitfield(instr, imm_offset + 31, imm_offset, new_val);
+		vm_write(data->vm_fd, instr, instr_size, addr);
+		fsync(data->vm_fd);
+		vm_read(data->vm_fd, instr, instr_size, addr);
+		val = get_bitfield(instr, imm_offset + 31, imm_offset);
+		igt_assert_eq_u32(val, new_val);
+		vals_changed++;
+	}
+	igt_debug("%s: %#x -> %#x %d times\n", __func__, old_val, new_val, vals_changed);
+	igt_assert_eq(vals_changed, 4);
+}
+
+static void eu_attention_resume_caching_trigger(struct xe_eudebug_debugger *d,
+						struct drm_xe_eudebug_event *e)
+{
+	struct online_debug_data *data = d->data;
+	uint32_t val, cur_ip = 0, next_bp;
+	uint32_t mismatch_ip = 0;
+	int cur_instr, mismatch_thread = -1;
+	int ret;
+	uint64_t seqno = 0;
+
+	/* handle every breakpoint only once */
+	if (data->steps_done >= data->instruction_count + 2)
+		goto resume;
+
+	igt_for_milliseconds(STARTUP_TIMEOUT_MS) {
+		val = vm_read_target_u32(data, get_thread_space_address(data, 0));
+		igt_debug("Waiting for all %d threads stopped at ip %#x\n", data->thread_count, val);
+		for (int i = 1; i < data->thread_count; ++i) {
+			mismatch_ip = vm_read_target_u32(data, get_thread_space_address(data, i));
+			if (val != mismatch_ip) {
+				mismatch_thread = i;
+				goto retry;
+			}
+		}
+		cur_ip = val;
+		break;
+	retry:
+		usleep(10000);
+	}
+	igt_assert_f(cur_ip, "Timeout waiting for all threads stopped at the same ip(%#x): "
+		     "thread=%d has ip=%#x, steps=%" PRIu32 "/%" PRIu32 "\n",
+		     val, mismatch_thread, mismatch_ip, data->steps_done,
+		     data->instruction_count + 2);
+
+	/* IPs are relative to Instruction Base Address. Bspec: 56626 */
+	cur_ip += data->bb_offset;
+
+	/*
+	 * Attention event should be raised for shader breakpoints on following stages:
+	 * - preamble nop,
+	 * - instruction_count * write subshader,
+	 * - epilogue nop
+	 * Detection/verification of the stage is performed by checking ip filled by SIP
+	 * before calling sync.host.
+	 */
+
+	if (!data->first_aip) {
+		/* 'nop' instruction from preamble */
+		igt_assert(data->aip_step);
+		data->first_aip = cur_ip + 0x10;
+		cur_instr = -1;
+	} else if (cur_ip >= data->first_aip) {
+		igt_assert_eq((cur_ip - data->first_aip) % data->aip_step, 0);
+		cur_instr = (cur_ip - data->first_aip) / data->aip_step;
+	} else {
+		cur_instr = -1;
+	}
+
+	next_bp = data->first_aip + (cur_instr + 1) * data->aip_step;
+	igt_debug("Breakpoint=%#x Step=%d/%d\n", cur_ip, data->steps_done, data->instruction_count + 2);
+	/* set breakpoint on next write instruction */
+	if (cur_instr + 1 < data->instruction_count) {
+		vm_read(data->vm_fd, &val, sizeof(val), next_bp);
+		val |= GENISA_BF_DBG_EXCEPTION;
+		vm_write(data->vm_fd, &val, sizeof(val), next_bp);
+		fsync(data->vm_fd);
+	}
+
+	/* restore current instruction */
+	if (0 <= cur_instr && cur_instr < data->instruction_count)
+		overwrite_immediate_value_in_common_target_write(data,
+								 cur_ip,
+								 CACHING_POISON_VALUE,
+								 CACHING_VALUE(cur_instr));
+
+	/* poison next instruction */
+	if (cur_instr + 1 < data->instruction_count)
+		overwrite_immediate_value_in_common_target_write(data,
+								 next_bp,
+								 CACHING_VALUE(cur_instr + 1),
+								 CACHING_POISON_VALUE);
+
+	/* check surface at each breakpoint that is after write instruction */
+	if (1 <= cur_instr && cur_instr <= data->instruction_count) {
+		uint32_t *ptr = malloc(data->target_size);
+		igt_assert(ptr);
+		vm_read_target(data, ptr, data->target_size, 0);
+		for (int i = 0; i < data->target_size / 4; ++i)
+			igt_assert_f(ptr[i] != CACHING_POISON_VALUE,
+				     "Poison value found at %04d: value=%#x, step=%" PRIu32
+				     ", ip=%#x, instruction=%d\n",
+				     4 * i, ptr[i], data->steps_done, cur_ip, cur_instr);
+		free(ptr);
+	}
+	++data->steps_done;
+
+resume:
+	ret = __eu_ctl_from_event(d->fd, e, DRM_XE_EUDEBUG_EU_CONTROL_CMD_RESUME, &seqno);
+	data->last_eu_control_seqno = seqno;
+	if (data->steps_done < data->instruction_count + 2) {
+		igt_assert_eq(ret, 0);
+	} else if (ret) {
+		igt_debug("Final/stale resume failed: ret=%d, seqno=%" PRIu64
+			  ", steps=%" PRIu32 "/%" PRIu32 "\n",
+			  ret, seqno, data->steps_done, data->instruction_count + 2);
+	}
+
+}
 
 static struct intel_bb *xe_bb_create_on_offset(int fd, uint32_t exec_queue, uint32_t vm,
 					       uint64_t offset, uint32_t size, uint64_t region)
@@ -2638,6 +2808,61 @@ static void test_debugger_reopen(int fd, struct drm_xe_engine_class_instance *hw
 	online_session_destroy(s);
 }
 
+/**
+ * SUBTEST: writes-caching-%s-bb-%s-target-%s
+ * Functionality: cache coherency
+ * Description:
+ *	Write incrementing values to 2-page-long target surface, poisoning the data one breakpoint
+ *	before each write instruction and restoring it when the poisoned instruction breakpoint
+ *	is hit. Expect to never see poison values in target surface.
+ *
+ *
+ * arg[1]:
+ *
+ * @sram:	Use page size of SRAM
+ * @vram:	Use page size of VRAM
+ *
+ * arg[2]:
+ *
+ * @sram:	Batchbuffer in SRAM
+ * @vram:	Batchbuffer in VRAM
+ *
+ * arg[3]:
+ *
+ * @sram:	Target surface in SRAM
+ * @vram:	Target surface in VRAM
+ */
+static void test_caching(int fd, struct drm_xe_engine_class_instance *hwe, uint64_t flags)
+{
+	struct online_debug_data *data;
+	struct xe_eudebug_session *s;
+
+	data = online_debug_data_create(fd, hwe, flags);
+	data->instruction_count = caching_get_instruction_count(data);
+
+	s = calloc(1, sizeof(*s));
+	igt_assert(s);
+
+	s->client = xe_eudebug_client_create_timeout(fd, run_online_client, data, XE_EUDEBUG_DEFAULT_CACHING_TIMEOUT_SEC);
+	s->debugger = xe_eudebug_debugger_create(fd, data);
+	s->priv = data;
+
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM, vm_open_trigger);
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
+					online_debug_data_trigger);
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+					ufence_ack_trigger);
+
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EU_ATTENTION,
+					eu_attention_debug_trigger);
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EU_ATTENTION,
+					eu_attention_resume_caching_trigger);
+
+	xe_eudebug_session_run(s);
+	online_session_check(s);
+	xe_eudebug_session_destroy(s);
+	online_debug_data_destroy(data);
+}
 
 #define is_compute_on_gt(__e, __gt) (((__e)->engine_class == DRM_XE_ENGINE_CLASS_RENDER || \
 				      (__e)->engine_class == DRM_XE_ENGINE_CLASS_COMPUTE) && \
@@ -2649,7 +2874,178 @@ struct xe_engine_list_entry {
 };
 
 #define MAX_TILES	2
+static int find_suitable_engines(struct drm_xe_engine_class_instance **hwes,
+				 int fd, bool many_tiles)
+{
+	struct xe_device *xe_dev;
+	struct drm_xe_engine_class_instance *e;
+	struct xe_engine_list_entry *en, *tmp;
+	struct igt_list_head compute_engines[MAX_TILES];
+	int gt_id;
+	int tile_id, i, engine_count = 0, tile_count = 0;
 
+	xe_dev = xe_device_get(fd);
+
+	for (i = 0; i < MAX_TILES; i++)
+		IGT_INIT_LIST_HEAD(&compute_engines[i]);
+
+	xe_for_each_gt(fd, gt_id) {
+		xe_for_each_engine(fd, e) {
+			if (is_compute_on_gt(e, gt_id)) {
+				tile_id = xe_dev->gt_list->gt_list[gt_id].tile_id;
+
+				en = malloc(sizeof(struct xe_engine_list_entry));
+				en->hwe = e;
+
+				igt_list_add_tail(&en->link, &compute_engines[tile_id]);
+			}
+		}
+	}
+
+	for (i = 0; i < MAX_TILES; i++) {
+		if (igt_list_empty(&compute_engines[i]))
+			continue;
+
+		if (many_tiles) {
+			en = igt_list_first_entry(&compute_engines[i], en, link);
+			hwes[engine_count++] = en->hwe;
+			tile_count++;
+		} else {
+			if (igt_list_length(&compute_engines[i]) > 1) {
+				igt_list_for_each_entry(en, &compute_engines[i], link)
+					hwes[engine_count++] = en->hwe;
+				break;
+			}
+		}
+	}
+
+	for (i = 0; i < MAX_TILES; i++) {
+		igt_list_for_each_entry_safe(en, tmp, &compute_engines[i], link) {
+			igt_list_del(&en->link);
+			free(en);
+		}
+	}
+
+	if (many_tiles)
+		igt_require_f(tile_count > 1, "Mulit-tile scenario requires more tiles\n");
+
+	return engine_count;
+}
+
+static uint64_t timespecs_diff_us(struct timespec *ts1, struct timespec *ts2)
+{
+	return (uint64_t)(fabs(igt_time_elapsed(ts1, ts2)) * USEC_PER_SEC);
+}
+
+/**
+ * SUBTEST: breakpoint-many-sessions-single-tile
+ * Functionality: multisession
+ * Description:
+ *	Schedules EU workload with preinstalled breakpoint on every compute engine
+ *	available on the tile. Checks if the contexts hit breakpoint in sequence
+ *	and resumes them.
+ *
+ * SUBTEST: breakpoint-many-sessions-tiles
+ * Functionality: multisession multiTile
+ * Description:
+ *	Schedules EU workload with preinstalled breakpoint on selected compute
+ *      engines, with one per tile. Checks if each context hit breakpoint and
+ *      resumes them.
+ */
+static void test_many_sessions_on_tiles(int fd, bool multi_tile)
+{
+	int n = 0, flags = SHADER_BREAKPOINT | SHADER_MIN_THREADS;
+	struct xe_eudebug_session **s;
+	struct online_debug_data **data;
+	struct drm_xe_engine_class_instance **hwe;
+	uint64_t diff;
+	int attempt_mask = 0, final_mask, should_break;
+	int i;
+
+	s = malloc(sizeof(*s) * xe_number_engines(fd));
+	data = malloc(sizeof(*data) * xe_number_engines(fd));
+	hwe = malloc(sizeof(*hwe) * xe_number_engines(fd));
+	n = find_suitable_engines(hwe, fd, multi_tile);
+
+	igt_require_f(n > 1, "Test requires at least two parallel compute engines!\n");
+
+	for (i = 0; i < n; i++) {
+		data[i] = online_debug_data_create(fd, hwe[i], flags);
+		s[i] = xe_eudebug_session_create(fd, run_online_client, NULL, data[i]);
+
+		online_add_attention_triggers(s[i], save_first_exception_trigger);
+		xe_eudebug_debugger_add_trigger(s[i]->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+						ufence_ack_trigger);
+
+
+		igt_assert_eq(xe_eudebug_debugger_attach(s[i]->debugger, s[i]->client), 0);
+
+		xe_eudebug_debugger_start_worker(s[i]->debugger);
+		xe_eudebug_client_start(s[i]->client);
+	}
+
+	final_mask = pow(2, n) - 1;
+	igt_for_milliseconds(s[0]->client->timeout_ms) {
+		if (attempt_mask == final_mask)
+			break;
+
+		for (i = 0; i < n; i++) {
+			if (attempt_mask & BIT(i))
+				continue;
+
+			should_break = 0;
+
+			if (!wait_for_exception(data[i], 1)) {
+				struct drm_xe_eudebug_event_eu_attention *eus;
+
+				attempt_mask |= BIT(i);
+				should_break = 1;
+
+				usleep(WORKLOAD_DELAY_US);
+				eus = (struct drm_xe_eudebug_event_eu_attention *)data[i]->exception_event;
+				eu_ctl_resume(s[i]->debugger->master_fd, s[i]->debugger->fd,
+					      eus->exec_queue_handle,
+					      eus->lrc_handle, eus->bitmask, eus->bitmask_size);
+				free(eus);
+			}
+
+			if (should_break)
+				break;
+
+		}
+	}
+
+	igt_assert_eq(attempt_mask, final_mask);
+
+	for (i = 0; i < n - 1; i++) {
+		diff = timespecs_diff_us(&data[i]->exception_arrived,
+					 &data[i + 1]->exception_arrived);
+
+		if (multi_tile)
+			igt_assert_f(diff < WORKLOAD_DELAY_US,
+				     "Expected to execute workloads concurrently. Actual delay: %" PRIu64 " us\n",
+				     diff);
+		else
+			igt_assert_f(diff >= WORKLOAD_DELAY_US,
+				     "Expected a serialization of workloads. Actual delay: %" PRIu64 " us\n",
+				     diff);
+	}
+
+	for (i = 0; i < n; i++) {
+		xe_eudebug_client_wait_done(s[i]->client);
+		xe_eudebug_debugger_stop_worker(s[i]->debugger);
+
+		xe_eudebug_event_log_print(s[i]->debugger->log, true);
+		online_session_check(s[i]);
+
+		xe_eudebug_session_destroy(s[i]);
+		online_debug_data_destroy(data[i]);
+	}
+
+	free(s);
+	free(data);
+	free(hwe);
+}
 
 static struct drm_xe_engine_class_instance *pick_compute(int fd, int gt)
 {
@@ -2746,6 +3142,33 @@ int igt_main()
 
 	test_gt_render_or_compute("debugger-reopen", fd, hwe)
 		test_debugger_reopen(fd, hwe, SHADER_N_NOOP_BREAKPOINT);
+
+	for (int i = 0; i < 8; i++) {
+		const bool caching_vram = i & 4, bb_vram = i & 2, target_vram = i & 1;
+		const int flags = (caching_vram ? SHADER_CACHING_VRAM : SHADER_CACHING_SRAM) |
+				  (bb_vram ? BB_IN_VRAM : BB_IN_SRAM) |
+				  (target_vram ? TARGET_IN_VRAM : TARGET_IN_SRAM);
+
+		igt_subtest_with_dynamic_f("writes-caching-%s-bb-%s-target-%s",
+					   caching_vram ? "vram" : "sram",
+					   bb_vram ? "vram" : "sram",
+					   target_vram ? "vram" : "sram") {
+			/* Skip before creating any per engine dynamic subtests */
+			igt_require_f(!(caching_vram || bb_vram || target_vram) ||
+				      xe_has_vram(fd), "Device does not have VRAM\n");
+
+			for (int gt = 0; (hwe = pick_compute(fd, gt)); gt++)
+				igt_dynamic_f("%s%d", xe_engine_class_string(hwe->engine_class),
+					      hwe->engine_instance)
+					test_caching(fd, hwe, flags);
+		}
+	}
+
+	igt_subtest("breakpoint-many-sessions-single-tile")
+		test_many_sessions_on_tiles(fd, false);
+
+	igt_subtest("breakpoint-many-sessions-tiles")
+		test_many_sessions_on_tiles(fd, true);
 
 	test_gt_render_or_compute("pagefault-read", fd, hwe)
 		test_pagefault_online(fd, hwe, SHADER_PAGEFAULT_READ);
