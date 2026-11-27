@@ -273,6 +273,7 @@ struct intel_bb {
 	uint16_t gt_id;
 
 	bool xe_bound;
+	bool xe_debug_data_bound;
 	uint32_t engine_syncobj;
 	uint32_t engine_id;
 	uint32_t last_engine;

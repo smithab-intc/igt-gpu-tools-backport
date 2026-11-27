@@ -1334,6 +1334,30 @@ static void __intel_bb_remove_intel_bufs(struct intel_bb *ibb)
 		intel_bb_remove_intel_buf(ibb, entry);
 }
 
+/*
+ * The eudebug exec path binds a dummy debug data range along with the
+ * objects. Remove it before the objects go, or the next bind of it in the
+ * same vm fails with -EEXIST. Nothing is mapped, so this needs no fence.
+ * A remove names the range only, the kernel rejects anything else set.
+ */
+static void xe_remove_debug_data(struct intel_bb *ibb)
+{
+	struct drm_xe_vm_bind_op_ext_debug_data op_ext = {
+		.base.name = XE_VM_BIND_OP_EXTENSIONS_DEBUG_DATA,
+		.addr = 0,
+		.range = 1,
+	};
+
+	if (!ibb->xe_debug_data_bound)
+		return;
+
+	igt_assert_eq(___xe_vm_bind(ibb->fd, ibb->vm_id, 0, 0, 0, 0, 0,
+				    DRM_XE_VM_BIND_OP_REMOVE_DEBUG_DATA, 0, NULL, 0, 0,
+				    intel_get_pat_idx_wb(ibb->fd), 0,
+				    to_user_pointer(&op_ext)), 0);
+	ibb->xe_debug_data_bound = false;
+}
+
 /**
  * intel_bb_destroy:
  * @ibb: pointer to intel_bb
@@ -1346,6 +1370,9 @@ void intel_bb_destroy(struct intel_bb *ibb)
 
 	ibb->refcount--;
 	igt_assert_f(ibb->refcount == 0, "Trying to destroy referenced bb!");
+
+	if (ibb->driver == INTEL_DRIVER_XE)
+		xe_remove_debug_data(ibb);
 
 	__intel_bb_remove_intel_bufs(ibb);
 	__intel_bb_destroy_relocations(ibb);
@@ -1401,42 +1428,71 @@ void intel_bb_destroy(struct intel_bb *ibb)
 #define XE_OBJ_PXP_BIT (0x100)
 #define XE_OBJ_PXP(rsvd1) ((rsvd1) & (XE_OBJ_PXP_BIT))
 
+static struct drm_xe_vm_bind_op *__xe_alloc_bind_ops(struct intel_bb *ibb,
+						     uint32_t op, uint32_t flags,
+						     uint32_t prefetch_region,
+						     bool dummy_debug_data)
+{
+	struct drm_i915_gem_exec_object2 **objects = ibb->objects;
+	struct drm_xe_vm_bind_op *bind_ops, *bind_op, *ret;
+	bool set_obj = (op & 0xffff) == DRM_XE_VM_BIND_OP_MAP;
+
+	ret = bind_ops = calloc(ibb->num_objects + (dummy_debug_data ? 1 : 0), sizeof(*bind_ops));
+	igt_assert(bind_ops);
+
+	if (dummy_debug_data) {
+		struct drm_xe_vm_bind_op_ext_debug_data *op_ext;
+
+		bind_op = &bind_ops[0];
+
+		op_ext = calloc(1, sizeof(*op_ext));
+		op_ext->base.name = XE_VM_BIND_OP_EXTENSIONS_DEBUG_DATA;
+		op_ext->flags = DRM_XE_VM_BIND_DEBUG_DATA_FLAG_PSEUDO;
+		op_ext->pseudopath = DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_SIP_AREA;
+		op_ext->addr = 0;
+		op_ext->range = 1;
+
+		bind_op->op = (op == DRM_XE_VM_BIND_OP_MAP ?
+			DRM_XE_VM_BIND_OP_ADD_DEBUG_DATA :
+			DRM_XE_VM_BIND_OP_REMOVE_DEBUG_DATA);
+		bind_op->extensions = to_user_pointer(op_ext);
+		bind_op->pat_index = intel_get_pat_idx_wb(ibb->fd);
+
+		bind_ops = &bind_ops[1];
+	}
+
+	igt_debug("bind_ops: %s\n", set_obj ? "MAP" : "UNMAP");
+	for (int i = 0; i < ibb->num_objects; i++) {
+		bind_op = &bind_ops[i];
+
+		if (set_obj)
+			bind_op->obj = objects[i]->handle;
+
+		bind_op->op = op;
+		bind_op->flags = flags;
+
+		if (XE_OBJ_PXP(objects[i]->rsvd1))
+			bind_op->flags |= DRM_XE_VM_BIND_FLAG_CHECK_PXP;
+		bind_op->obj_offset = 0;
+		bind_op->addr = objects[i]->offset;
+		bind_op->range = XE_OBJ_SIZE(objects[i]->rsvd1);
+		bind_op->prefetch_mem_region_instance = prefetch_region;
+		if (set_obj)
+			bind_op->pat_index = XE_OBJ_PAT_IDX(objects[i]->rsvd1);
+
+		igt_debug("  [%d]: handle: %u, offset: %llx, size: %llx pat_index: %u\n",
+			  i, bind_op->obj, (long long)bind_op->addr, (long long)bind_op->range,
+			  bind_op->pat_index);
+	}
+
+	return ret;
+}
+
 static struct drm_xe_vm_bind_op *xe_alloc_bind_ops(struct intel_bb *ibb,
 						   uint32_t op, uint32_t flags,
 						   uint32_t prefetch_region)
 {
-	struct drm_i915_gem_exec_object2 **objects = ibb->objects;
-	struct drm_xe_vm_bind_op *bind_ops, *ops;
-	bool set_obj = (op & 0xffff) == DRM_XE_VM_BIND_OP_MAP;
-
-	bind_ops = calloc(ibb->num_objects, sizeof(*bind_ops));
-	igt_assert(bind_ops);
-
-	igt_debug("bind_ops: %s\n", set_obj ? "MAP" : "UNMAP");
-	for (int i = 0; i < ibb->num_objects; i++) {
-		ops = &bind_ops[i];
-
-		if (set_obj)
-			ops->obj = objects[i]->handle;
-
-		ops->op = op;
-		ops->flags = flags;
-
-		if (XE_OBJ_PXP(objects[i]->rsvd1))
-			ops->flags |= DRM_XE_VM_BIND_FLAG_CHECK_PXP;
-		ops->obj_offset = 0;
-		ops->addr = objects[i]->offset;
-		ops->range = XE_OBJ_SIZE(objects[i]->rsvd1);
-		ops->prefetch_mem_region_instance = prefetch_region;
-		if (set_obj)
-			ops->pat_index = XE_OBJ_PAT_IDX(objects[i]->rsvd1);
-
-		igt_debug("  [%d]: handle: %u, offset: %llx, size: %llx pat_index: %u\n",
-			  i, ops->obj, (long long)ops->addr, (long long)ops->range,
-			  ops->pat_index);
-	}
-
-	return bind_ops;
+	return __xe_alloc_bind_ops(ibb, op, flags, prefetch_region, false);
 }
 
 static void __unbind_xe_objects(struct intel_bb *ibb)
@@ -1449,6 +1505,8 @@ static void __unbind_xe_objects(struct intel_bb *ibb)
 
 	syncs[0].handle = ibb->engine_syncobj;
 	syncs[1].handle = syncobj_create(ibb->fd, 0);
+
+	xe_remove_debug_data(ibb);
 
 	if (ibb->num_objects > 1) {
 		struct drm_xe_vm_bind_op *bind_ops;
@@ -2720,25 +2778,17 @@ __xe_lr_bb_exec(struct intel_bb *ibb, uint64_t flags, bool sync)
 	syncs[0].addr = vm_sync_addr;
 	syncs[1].addr = exec_sync_addr;
 
-	if (ibb->num_objects > 1) {
-		bind_ops = xe_alloc_bind_ops(ibb, DRM_XE_VM_BIND_OP_MAP, 0, 0);
-		xe_vm_bind_array(ibb->fd, ibb->vm_id, 0, bind_ops,
-				 ibb->num_objects, syncs, 1);
-		free(bind_ops);
-	} else {
-		igt_debug("bind: MAP\n");
-		igt_debug("  handle: %u, offset: %llx, size: %llx\n",
-			  ibb->handle, (long long)ibb->batch_offset,
-			  (long long)ibb->size);
-		xe_vm_bind_async(ibb->fd, ibb->vm_id, 0, ibb->handle, 0,
-				 ibb->batch_offset, ibb->size, syncs, 1);
-	}
+	bind_ops = __xe_alloc_bind_ops(ibb, DRM_XE_VM_BIND_OP_MAP, 0, 0, true);
+	xe_vm_bind_array(ibb->fd, ibb->vm_id, 0, bind_ops, ibb->num_objects + 1, syncs, 1);
+	free(from_user_pointer(bind_ops[0].extensions));
+	free(bind_ops);
 
 	/* use default vm_bind_exec_queue */
 	xe_wait_ufence(ibb->fd, &sync_data->vm_sync, USER_FENCE_VALUE, 0, -1);
 	gem_munmap(map, ibb->size);
 
 	ibb->xe_bound = true;
+	ibb->xe_debug_data_bound = true;
 	ibb->user_fence_value = USER_FENCE_VALUE;
 	ibb->user_fence_offset = sync_offset + sizeof(uint64_t);
 
