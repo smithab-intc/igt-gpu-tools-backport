@@ -26,6 +26,7 @@
 #include "igt_sysfs.h"
 #include "xe/xe_ioctl.h"
 #include "xe/xe_query.h"
+#include "xe/xe_eudebug.h"
 #include "xe/xe_oa.h"
 #include "xe/xe_wa.h"
 
@@ -4238,6 +4239,52 @@ test_sysctl_defaults(void)
  * opens a stream, that oa unit is exclusive to the user, other users get -EBUSY on
  * trying to open a stream.
  */
+/**
+ * SUBTEST: eudebug-exclusive
+ * Description: Check that OA and the EU debugger refuse to be enabled at the same time
+ */
+static void test_eudebug_exclusive(void)
+{
+	uint64_t properties[] = {
+		DRM_XE_OA_PROPERTY_OA_UNIT_ID, 0,
+
+		/* Include OA reports in samples */
+		DRM_XE_OA_PROPERTY_SAMPLE_OA, true,
+
+		/* OA unit configuration */
+		DRM_XE_OA_PROPERTY_OA_METRIC_SET, default_test_set->perf_oa_metrics_set,
+		DRM_XE_OA_PROPERTY_OA_FORMAT, __ff(default_test_set->perf_oa_format),
+		DRM_XE_OA_PROPERTY_OA_PERIOD_EXPONENT, oa_exponent_default,
+	};
+	struct intel_xe_oa_open_prop param = {
+		.num_properties = ARRAY_SIZE(properties) / 2,
+		.properties_ptr = to_user_pointer(properties),
+	};
+	bool enable = true, disable = false, was_enabled;
+
+	/* Requires the eudebug toggle, i.e. CONFIG_DRM_XE_EUDEBUG */
+	igt_require(__xe_eudebug_enable_getset(drm_fd, &was_enabled, NULL) == 0);
+
+	/* eudebug enabled: stream open is refused */
+	igt_assert_eq(__xe_eudebug_enable_getset(drm_fd, NULL, &enable), 0);
+	intel_xe_perf_ioctl_err(drm_fd, DRM_XE_OBSERVATION_OP_STREAM_OPEN, &param, EBUSY);
+
+	/* eudebug disabled: stream opens */
+	xe_eudebug_enable(drm_fd, false);
+	stream_fd = __perf_open(drm_fd, &param, false);
+
+	/* stream open: enabling eudebug is refused */
+	igt_assert_eq(__xe_eudebug_enable_getset(drm_fd, NULL, &enable), -EBUSY);
+
+	__perf_close(stream_fd);
+
+	/* stream gone: the hw is left in a state where eudebug can be enabled */
+	xe_eudebug_enable(drm_fd, true);
+	igt_assert_eq(__xe_eudebug_enable_getset(drm_fd, NULL, &disable), 0);
+
+	xe_eudebug_enable(drm_fd, was_enabled);
+}
+
 static void test_oa_unit_exclusive_stream(void)
 {
 	struct drm_xe_query_oa_units *qoa = xe_oa_units(drm_fd);
@@ -5121,6 +5168,9 @@ int igt_main_args("b:td", long_options, help_str, opt_handler, NULL)
 	igt_subtest_group() {
 		igt_subtest("oa-unit-exclusive-stream")
 			test_oa_unit_exclusive_stream();
+
+		igt_subtest("eudebug-exclusive")
+			test_eudebug_exclusive();
 
 		igt_subtest("oa-unit-concurrent-oa-buffer-read") {
 			igt_require(!igt_run_in_simulation());
