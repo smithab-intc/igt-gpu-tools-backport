@@ -20,6 +20,7 @@
 #include "igt_sysfs.h"
 #include "lib/igt_syncobj.h"
 #include "lib/intel_pat.h"
+#include "xe/xe_eudebug.h"
 #include "xe/xe_ioctl.h"
 #include "xe/xe_oa.h"
 #include "xe/xe_query.h"
@@ -350,8 +351,21 @@ static void probe_fail_guc(const char pci_slot[], const char function_name[],
  * @xe_pxp_exec_queue_add:                xe_pxp_exec_queue_add
  */
 
-#define EXEC_QUEUE_LR	BIT(0)
-#define EXEC_QUEUE_PXP	BIT(1)
+/**
+ * SUBTEST: exec-queue-create-fail-eudebug-%s
+ * Description: inject an error in function %arg[1] used in exec queue create IOCTL
+ *		to make it fail for a debuggable exec queue, which the EU debugger
+ *		has already been given a target list entry for
+ * Functionality: fault
+ *
+ * arg[1]:
+ * @xe_hw_engine_group_add_exec_queue:    xe_hw_engine_group_add_exec_queue
+ * @xe_vm_add_compute_exec_queue:         xe_vm_add_compute_exec_queue
+ */
+
+#define EXEC_QUEUE_LR		BIT(0)
+#define EXEC_QUEUE_PXP		BIT(1)
+#define EXEC_QUEUE_EUDEBUG	BIT(2)
 static void
 exec_queue_create_fail(int fd, struct drm_xe_engine_class_instance *instance,
 		       const char pci_slot[], const char function_name[],
@@ -361,6 +375,7 @@ exec_queue_create_fail(int fd, struct drm_xe_engine_class_instance *instance,
 	struct drm_xe_ext_set_property ext = { 0 };
 	uint64_t ext_ptr = 0;
 	uint32_t vm;
+	int err;
 
 	if (flags & EXEC_QUEUE_PXP) {
 		igt_require(xe_wait_for_pxp_init(fd) == 0);
@@ -371,10 +386,20 @@ exec_queue_create_fail(int fd, struct drm_xe_engine_class_instance *instance,
 		ext_ptr = to_user_pointer(&ext);
 	}
 
+	if (flags & EXEC_QUEUE_EUDEBUG) {
+		ext.base.name = DRM_XE_EXEC_QUEUE_EXTENSION_SET_PROPERTY,
+		ext.property = DRM_XE_EXEC_QUEUE_SET_PROPERTY_EUDEBUG,
+		ext.value = DRM_XE_EXEC_QUEUE_EUDEBUG_FLAG_ENABLE;
+		ext_ptr = to_user_pointer(&ext);
+	}
+
 	vm = xe_vm_create(fd, flags & EXEC_QUEUE_LR ? DRM_XE_VM_CREATE_FLAG_LR_MODE : 0, 0);
 
 	/* sanity check */
-	igt_assert_eq(__xe_exec_queue_create(fd, vm, 1, 1, instance, ext_ptr, &exec_queue_id), 0);
+	err = __xe_exec_queue_create(fd, vm, 1, 1, instance, ext_ptr, &exec_queue_id);
+	igt_require_f(!(flags & EXEC_QUEUE_EUDEBUG) || err != -EOPNOTSUPP,
+		      "Debuggable exec queues are not supported\n");
+	igt_assert_eq(err, 0);
 	xe_exec_queue_destroy(fd, exec_queue_id);
 
 	ignore_dmesg_errors_from_dut(pci_slot);
@@ -615,6 +640,12 @@ int igt_main_args("I:", NULL, help_str, opt_handler, NULL)
 		{ }
 	};
 
+	const struct section exec_queue_create_eudebug_fail_functions[] = {
+		{ "xe_hw_engine_group_add_exec_queue", EXEC_QUEUE_LR | EXEC_QUEUE_EUDEBUG },
+		{ "xe_vm_add_compute_exec_queue", EXEC_QUEUE_LR | EXEC_QUEUE_EUDEBUG },
+		{ }
+	};
+
 	const struct section exec_queue_create_vmbind_fail_functions[] = {
 		{ "xe_exec_queue_create_bind", 0 },
 		{ }
@@ -656,6 +687,22 @@ int igt_main_args("I:", NULL, help_str, opt_handler, NULL)
 				if (hwe->engine_class != DRM_XE_ENGINE_CLASS_VM_BIND)
 					exec_queue_create_fail(fd, hwe, pci_slot,
 							       s->name, s->flags);
+
+	for (const struct section *s = exec_queue_create_eudebug_fail_functions; s->name; s++)
+		igt_subtest_f("exec-queue-create-fail-eudebug-%s", s->name) {
+			bool was_enabled;
+
+			igt_require(__xe_eudebug_enable_getset(fd, &was_enabled, NULL) == 0);
+			xe_eudebug_enable(fd, true);
+
+			xe_for_each_engine(fd, hwe)
+				if (hwe->engine_class == DRM_XE_ENGINE_CLASS_RENDER ||
+				    hwe->engine_class == DRM_XE_ENGINE_CLASS_COMPUTE)
+					exec_queue_create_fail(fd, hwe, pci_slot,
+							       s->name, s->flags);
+
+			xe_eudebug_enable(fd, was_enabled);
+		}
 
 	for (const struct section *s = exec_queue_create_vmbind_fail_functions; s->name; s++)
 		igt_subtest_f("exec-queue-create-fail-%s", s->name)
