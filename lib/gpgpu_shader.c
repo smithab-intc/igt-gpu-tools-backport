@@ -780,9 +780,9 @@ void gpgpu_shader__write_aip(struct gpgpu_shader *shdr, uint32_t y_offset)
 {
 	emit_iga64_code(shdr, media_block_write_aip, R"(
 // Payload
-(W)	mov(1)		r5.0:ud		cr0.2:ud
-	SET_THREAD_SPACE_ADDR(r4, 0, ARG(0):ud, 4)
-(W)	STORE_SPACE_DW(r4, r5)
+(W)	mov(1)		r7.0:ud		cr0.2:ud
+	SET_THREAD_SPACE_ADDR(r6, 0, ARG(0):ud, 4)
+(W)	STORE_SPACE_DW(r6, r7)
 	)", y_offset);
 }
 
@@ -876,28 +876,21 @@ void gpgpu_shader__write_on_exception(struct gpgpu_shader *shdr, uint32_t value,
 /**
  * gpgpu_shader__end_system_routine:
  * @shdr: shader to be modified
- * @breakpoint_suppress: breakpoint suppress flag
  *
  * Return from system routine. To prevent infinite jumping to the system
- * routine on a breakpoint, @breakpoint_suppress flag has to be set.
+ * routine on a breakpoint suppress breakpoint.
  */
-void gpgpu_shader__end_system_routine(struct gpgpu_shader *shdr,
-				      bool breakpoint_suppress)
+void gpgpu_shader__end_system_routine(struct gpgpu_shader *shdr)
 {
-	/*
-	 * set breakpoint suppress bit to avoid an endless loop
-	 * when sip was invoked by a breakpoint
-	 */
-	if (breakpoint_suppress)
-		emit_iga64_code(shdr, breakpoint_suppress, R"(
-(W)	or(1)		cr0.0:ud	cr0.0:ud	0x8000:ud
-		)");
-
 	emit_iga64_code(shdr, end_system_routine, R"(
-(W)	and(1)		cr0.1:ud	cr0.1:ud	ARG(0):ud
-// return to an application
-(W)	and(1)		cr0.0:ud	cr0.0:ud	0x7FFFFFFD:ud
-	)", 0x7fffff | (1 << 26)); /* clear all exceptions, except read only bit */
+(W)	mov(1)		f1.0:ud		0x0:ud
+(W)	and(1)(ne)f1.0	null:ud		cr0.1:ud	0x80000000:ud
+(W&f1.0)or(1)		cr0.0:ud		cr0.0:ud	0x8000:ud
+	// clear all exceptions, except read only bit
+(W)	and(1)		cr0.1:ud		cr0.1:ud	0x047fffff:ud
+	// return to an application
+(W)	and(1)		cr0.0:ud		cr0.0:ud	0x7FFFFFFD:ud
+	)"); /* clear all exceptions, except read only bit */
 }
 
 /**
@@ -917,7 +910,7 @@ void gpgpu_shader__end_system_routine_step_if_eq(struct gpgpu_shader *shdr,
 	emit_iga64_code(shdr, end_system_routine_step_if_eq, R"(
 (W)	or(1)		cr0.0:ud	cr0.0:ud	0x8000:ud
 (W)	and(1)		cr0.1:ud	cr0.1:ud	ARG(0):ud
-	SET_SHARED_SPACE_ADDR(r30, ARG(0):ud, 4)
+	SET_SHARED_SPACE_ADDR(r30, ARG(1):ud, 4)
 (W)	LOAD_SPACE_DW(r31, r30)
 // clear the flag register
 (W)	mov(1)		f0.0:ud		0x0:ud
