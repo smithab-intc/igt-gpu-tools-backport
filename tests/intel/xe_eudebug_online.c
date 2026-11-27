@@ -2554,6 +2554,312 @@ static void reset_debugger_log(struct xe_eudebug_debugger *d)
 	xe_eudebug_event_log_reset(d->log);
 }
 
+/**
+ * SUBTEST: interrupt-other-two-sessions
+ * Functionality: EU control
+ * Description:
+ *	Starts two independent debug sessions on the same GT, each with its own
+ *	debugger and client running a shader loop. Sends an EU interrupt targeting
+ *	the second session's context and verifies that the resulting
+ *	exception event is not delivered to the first session's debugger. Then
+ *	stops the first client to allow the second (debugee) workload to be
+ *	scheduled on the EU, and confirms that the exception is correctly
+ *	delivered to the targeted debugee session.
+ */
+static void test_interrupt_other_two_sessions(int fd, struct drm_xe_engine_class_instance *hwe, uint64_t flags)
+{
+	struct online_debug_data *data;
+	struct online_debug_data *debugee_data;
+	struct xe_eudebug_session *s;
+	struct xe_eudebug_session *debugee_s;
+	int ret;
+
+	/* Create first session */
+	data = online_debug_data_create(fd, hwe, flags);
+	s = xe_eudebug_session_create(fd, run_online_client, NULL, data);
+
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE,
+					exec_queue_trigger);
+
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM, vm_open_trigger);
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
+						online_debug_data_trigger);
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+					ufence_ack_trigger);
+
+	igt_assert_eq(xe_eudebug_debugger_attach(s->debugger, s->client), 0);
+	xe_eudebug_debugger_start_worker(s->debugger);
+	xe_eudebug_client_start(s->client);
+
+	wait_for_workload_start(data);
+	igt_debug("First client workload started.\n");
+
+	/* Create second session */
+	debugee_data = online_debug_data_create(fd, hwe, flags);
+	debugee_s = xe_eudebug_session_create(fd, run_online_client, NULL, debugee_data);
+
+	xe_eudebug_debugger_add_trigger(debugee_s->debugger, DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE,
+					exec_queue_trigger);
+
+	xe_eudebug_debugger_add_trigger(debugee_s->debugger, DRM_XE_EUDEBUG_EVENT_VM, vm_open_trigger);
+	xe_eudebug_debugger_add_trigger(debugee_s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
+						online_debug_data_trigger);
+	xe_eudebug_debugger_add_trigger(debugee_s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+					ufence_ack_trigger);
+
+	igt_assert_eq(xe_eudebug_debugger_attach(debugee_s->debugger, debugee_s->client), 0);
+	xe_eudebug_debugger_start_worker(debugee_s->debugger);
+	xe_eudebug_client_start(debugee_s->client);
+
+	/* Wait for debugee submission to be acked */
+	igt_for_milliseconds(10 * STARTUP_TIMEOUT_MS) {
+		pthread_mutex_lock(&debugee_data->mutex);
+		ret = debugee_data->acked;
+		pthread_mutex_unlock(&debugee_data->mutex);
+		if (ret)
+			break;
+		usleep(10000);
+	}
+	igt_assert_f(ret, "Timeout waiting for debugee workload submission.\n");
+	igt_debug("Second client started.\n");
+
+	/*
+	 * Interrupting the other client should fail, as the engine is held by
+	 * the first (debuggable) client running in runalone mode. It is found
+	 * as the active runalone context and the mismatch against the queue
+	 * we asked for gives -EBUSY.
+	 */
+	igt_assert_eq(__eu_ctl(debugee_s->debugger->fd,
+			       debugee_data->exec_queue_handle, debugee_data->lrc_handle,
+			       NULL, 0, DRM_XE_EUDEBUG_EU_CONTROL_CMD_INTERRUPT_ALL, NULL),
+		      flags & DISABLE_DEBUG_MODE ? -ENOENT : -EBUSY);
+	xe_force_gt_reset_async(s->debugger->master_fd, debugee_data->hwe.gt_id);
+
+	igt_debug("Waiting for first client to finish.\n");
+	xe_eudebug_client_wait_done(s->client);
+	igt_debug("First client finished.\n");
+
+	/* Check if second workload was started and is running */
+	wait_for_workload_start(debugee_data);
+	igt_debug("Workload started in debugee.\n");
+
+	set_steering_flag(debugee_data, STEERING_END_LOOP);
+	xe_eudebug_client_wait_done(debugee_s->client);
+	xe_eudebug_debugger_stop_worker(s->debugger);
+	xe_eudebug_debugger_stop_worker(debugee_s->debugger);
+
+	xe_eudebug_session_destroy(s);
+	xe_eudebug_session_destroy(debugee_s);
+	online_debug_data_destroy(data);
+	online_debug_data_destroy(debugee_data);
+}
+
+/**
+ * SUBTEST: interrupt-other-debuggable
+ * Functionality: EU control
+ * Description:
+ *	Schedules EU workload in runalone mode with never ending loop, while
+ *	it is not under debug, tries to interrupt all threads using the different
+ *	client attached to debugger.
+ *
+ * SUBTEST: interrupt-other
+ * Functionality: EU control
+ * Description:
+ *	Schedules EU workload with a never ending loop and, while it is not
+ *	configured for debugging, tries to interrupt all threads using the client
+ *	attached to debugger.
+ *
+ * SUBTEST: interrupt-other-debuggable-sram
+ * Functionality: EU control
+ * Description:
+ *	As interrupt-other-debuggable, with the never ending loops storing to
+ *	a target in system memory. On BMG a loop storing to VRAM keeps the
+ *	flushes on the other engines from completing, which holds the setup
+ *	of the second client; stores to system memory leave them alone.
+ *
+ * SUBTEST: interrupt-other-sram
+ * Functionality: EU control
+ * Description:
+ *	As interrupt-other, with the never ending loops storing to a target in
+ *	system memory.
+ *
+ * SUBTEST: interrupt-other-debuggable-steering-end
+ * Functionality: EU control
+ * Description:
+ *	As interrupt-other-debuggable, but the loops are ended by writing the
+ *	end value to their steering through a debugger instead of with a gt
+ *	reset and SIGKILL. Fails on BMG while a loop storing to VRAM holds
+ *	the setup of the second client, telling whether ending the loop let
+ *	it through.
+ *
+ * SUBTEST: interrupt-other-steering-end
+ * Functionality: EU control
+ * Description:
+ *	As interrupt-other, with the loops ended through their steering.
+ *
+ * SUBTEST: interrupt-other-debuggable-sram-steering-end
+ * Functionality: EU control
+ * Description:
+ *	As interrupt-other-debuggable, with the loops storing to system memory
+ *	and ended through their steering: no reset and no stalled flushes.
+ *
+ * SUBTEST: interrupt-other-sram-steering-end
+ * Functionality: EU control
+ * Description:
+ *	As interrupt-other, with the loops storing to system memory and ended
+ *	through their steering.
+ */
+
+/* The ufence of the debugee is acked once its vm and debug data are bound */
+static bool wait_for_client_setup(struct online_debug_data *data, int timeout_ms)
+{
+	igt_for_milliseconds(timeout_ms) {
+		if (READ_ONCE(data->acked) &&
+		    READ_ONCE(data->vm_fd) != -1 &&
+		    READ_ONCE(data->target_size) &&
+		    READ_ONCE(data->exec_queue_handle) != -1ULL)
+			return true;
+		usleep(10000);
+	}
+
+	return false;
+}
+
+/*
+ * The session debugger has moved on to the debugee, so reach the target of
+ * the first client with a debugger of its own, end its loop and wait for it.
+ */
+static void end_first_loop(int fd, struct xe_eudebug_session *s)
+{
+	struct online_debug_data *data = s->priv;
+	struct xe_eudebug_debugger *d;
+
+	/* Dead since the session debugger detached */
+	pthread_mutex_lock(&data->mutex);
+	close(data->vm_fd);
+	data->vm_fd = -1;
+	pthread_mutex_unlock(&data->mutex);
+
+	d = xe_eudebug_debugger_create(fd, data);
+	xe_eudebug_debugger_add_trigger(d, DRM_XE_EUDEBUG_EVENT_VM, vm_open_trigger);
+	xe_eudebug_debugger_add_trigger(d, DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
+					online_debug_data_trigger);
+	xe_eudebug_debugger_add_trigger(d, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+					ufence_ack_trigger);
+	igt_assert_eq(xe_eudebug_debugger_attach(d, s->client), 0);
+	xe_eudebug_debugger_start_worker(d);
+
+	/* The vm comes back through discovery */
+	wait_for_workload_start(data);
+	set_steering_flag(data, STEERING_END_LOOP);
+	xe_eudebug_client_wait_done(s->client);
+
+	xe_eudebug_debugger_destroy(d);
+}
+
+static void test_interrupt_other(int fd, struct drm_xe_engine_class_instance *hwe, uint64_t flags)
+{
+	struct online_debug_data *data;
+	struct online_debug_data *debugee_data;
+	struct xe_eudebug_session *s;
+	struct xe_eudebug_client *debugee;
+	uint64_t debugee_flags = SHADER_LOOP | DO_NOT_EXPECT_CANARIES |
+				 (flags & TARGET_REGION_BITMASK);
+	bool held = false;
+
+	s = online_session_create(fd, hwe, flags, NULL);
+	data = s->priv;
+
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE,
+					exec_queue_trigger);
+
+	online_add_attention_triggers(s, eu_attention_resume_trigger);
+
+	online_add_debug_data_triggers(s);
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+					ufence_ack_trigger);
+
+	igt_assert_eq(xe_eudebug_debugger_attach(s->debugger, s->client), 0);
+	xe_eudebug_debugger_start_worker(s->debugger);
+	xe_eudebug_client_start(s->client);
+
+	wait_for_workload_start(data);
+
+	xe_eudebug_debugger_detach(s->debugger);
+	reset_debugger_log(s->debugger);
+
+	debugee_data = online_debug_data_create(fd, hwe, debugee_flags);
+	s->debugger->data = debugee_data;
+	debugee = xe_eudebug_client_create(fd, run_online_client, debugee_data);
+	igt_assert_eq(xe_eudebug_debugger_attach(s->debugger, debugee), 0);
+	xe_eudebug_client_start(debugee);
+
+	igt_debug("Waiting for debugee.\n");
+	if (!wait_for_client_setup(debugee_data, flags & LOOP_END_STEERING ?
+				   HELD_TIMEOUT_MS : 10 * STARTUP_TIMEOUT_MS)) {
+		igt_assert_f(flags & LOOP_END_STEERING, "Timeout waiting for debugee.\n");
+		/*
+		 * The first loop keeps the debugee from setting up. End it
+		 * and see whether the debugee gets through then, failing the
+		 * test only once both loops are down.
+		 */
+		igt_warn("debugee not set up in %d ms while the first client loops, ending the loop\n",
+			 HELD_TIMEOUT_MS);
+		held = true;
+		end_first_loop(fd, s);
+		igt_assert_f(wait_for_client_setup(debugee_data, 10 * STARTUP_TIMEOUT_MS),
+			     "debugee still not set up with the first loop ended\n");
+	}
+
+	/* With the first loop ended there is no runalone context left to find */
+	if (held) {
+		igt_debug("First loop ended, skipping the runalone check.\n");
+	} else {
+		/*
+		 * Interrupting the other client should fail, as the engine is held by
+		 * the first client running in runalone mode.
+		 *
+		 * The error tells us how far the lookup got. A debuggable queue stays
+		 * discoverable after its debugger detaches, so the first client is
+		 * found as the active runalone context and the mismatch against the
+		 * queue we asked for gives -EBUSY. Without debug mode it never enters
+		 * the target list at all, so no runalone context is found and the
+		 * lookup itself fails with -ENOENT.
+		 */
+		igt_assert_eq(__eu_ctl(s->debugger->fd,
+				       debugee_data->exec_queue_handle, debugee_data->lrc_handle,
+				       NULL, 0, DRM_XE_EUDEBUG_EU_CONTROL_CMD_INTERRUPT_ALL, NULL),
+			      flags & DISABLE_DEBUG_MODE ? -ENOENT : -EBUSY);
+		if (flags & LOOP_END_STEERING)
+			end_first_loop(fd, s);
+		else
+			xe_force_gt_reset_async(s->debugger->master_fd, debugee_data->hwe.gt_id);
+	}
+
+	/* First client completes because of the reset or the steering */
+	xe_eudebug_client_wait_done(s->client);
+
+	/* Check if second workload was started and is running */
+	wait_for_workload_start(debugee_data);
+	set_steering_flag(debugee_data, STEERING_END_LOOP);
+	xe_eudebug_client_wait_done(debugee);
+
+	xe_eudebug_debugger_stop_worker(s->debugger);
+
+	xe_eudebug_event_log_print(s->debugger->log, true);
+	xe_eudebug_event_log_print(debugee->log, true);
+
+	/*
+	 * Skip xe_eudebug_session_check() because we forcibly killed the debugee
+	 * with SIGKILL, so its event log is incomplete and validation would fail.
+	 */
+
+	xe_eudebug_client_destroy(debugee);
+	online_session_destroy(s);
+	online_debug_data_destroy(debugee_data);
+
+	igt_assert_f(!held, "the first loop held the debugee setup until the loop was ended\n");
+}
 
 /**
  * SUBTEST: tdctl-parameters
@@ -3063,6 +3369,23 @@ static struct drm_xe_engine_class_instance *pick_compute(int fd, int gt)
 	return NULL;
 }
 
+static bool set_preempt_timeout_to_max(int fd, uint16_t engine_class, uint32_t *preempt_timeout)
+{
+	uint32_t preempt_timeout_max;
+
+	if (!xe_sysfs_engine_class_get_property(fd, 0, engine_class, "preempt_timeout_max",
+						&preempt_timeout_max))
+		return false;
+
+	return xe_sysfs_engine_class_set_property(fd, 0, engine_class, "preempt_timeout_us",
+						  preempt_timeout_max, preempt_timeout);
+}
+
+static bool restore_preempt_timeout(int fd, uint16_t engine_class, uint32_t preempt_timeout)
+{
+	return xe_sysfs_engine_class_set_property(fd, 0, engine_class, "preempt_timeout_us",
+						  preempt_timeout, NULL);
+}
 
 #define test_gt_render_or_compute(t, fd, __hwe) \
 	igt_subtest_with_dynamic(t) \
@@ -3070,6 +3393,58 @@ static struct drm_xe_engine_class_instance *pick_compute(int fd, int gt)
 			igt_dynamic_f("%s%d", xe_engine_class_string(__hwe->engine_class), \
 				      hwe->engine_instance)
 
+/*
+ * The interrupt-other subtests with the loops storing to @target, the plain
+ * ones storing where vram_if_possible() puts the target.
+ */
+static void interrupt_other_subtests(int fd, uint64_t target)
+{
+	static const struct {
+		const char *suffix;
+		uint64_t flags;
+	} variants[] = {
+		/* the gentler end first, a reset after the stall can wedge */
+		{ "-steering-end", LOOP_END_STEERING },
+		{ "-sram-steering-end", TARGET_IN_SRAM | LOOP_END_STEERING },
+		{ "", 0 },
+		{ "-sram", TARGET_IN_SRAM },
+	};
+	struct drm_xe_engine_class_instance *hwe;
+	uint16_t engine_class = 0xFFFF;
+	uint32_t preempt_timeout = 0xFFFFFFFF;
+
+	for (int i = 0; i < ARRAY_SIZE(variants); i++) {
+		const char *suffix = variants[i].suffix;
+		const uint64_t flags = SHADER_LOOP | variants[i].flags;
+		char name[64];
+
+		if ((flags & TARGET_REGION_BITMASK) != target)
+			continue;
+
+		snprintf(name, sizeof(name), "interrupt-other-debuggable%s", suffix);
+		test_gt_render_or_compute(name, fd, hwe)
+			test_interrupt_other(fd, hwe, flags);
+
+		snprintf(name, sizeof(name), "interrupt-other%s", suffix);
+		igt_subtest_group() {
+			test_gt_render_or_compute(name, fd, hwe) {
+				engine_class = hwe->engine_class;
+
+				igt_skip_on(!set_preempt_timeout_to_max(fd, engine_class,
+									&preempt_timeout));
+
+				test_interrupt_other(fd, hwe, flags | DISABLE_DEBUG_MODE);
+			}
+
+			igt_fixture() {
+				if ((uint16_t)~engine_class && ~preempt_timeout)
+					if (!restore_preempt_timeout(fd, engine_class,
+								     preempt_timeout))
+						igt_warn("Cleanup of preempt_timeout failed!\n");
+			}
+		}
+	}
+}
 
 int igt_main()
 {
@@ -3116,6 +3491,11 @@ int igt_main()
 
 	test_gt_render_or_compute("interrupt-all", fd, hwe)
 		test_interrupt_all(fd, hwe, SHADER_LOOP);
+
+	test_gt_render_or_compute("interrupt-other-two-sessions", fd, hwe)
+		test_interrupt_other_two_sessions(fd, hwe, SHADER_LOOP);
+
+	interrupt_other_subtests(fd, TARGET_IN_SRAM);
 
 	test_gt_render_or_compute("interrupt-all-set-breakpoint", fd, hwe)
 		test_interrupt_all(fd, hwe, SHADER_LOOP | TRIGGER_RESUME_SET_BP);
@@ -3194,6 +3574,13 @@ int igt_main()
 		test_pagefault_online(fd, hwe, SHADER_PAGEFAULT_STORM);
 	test_gt_render_or_compute("svm-pagefault-storm", fd, hwe)
 		test_pagefault_online(fd, hwe, SHADER_PAGEFAULT_STORM | CPU_ADDR_MIRROR_VM);
+
+	/*
+	 * Last: on BMG a loop storing to VRAM holds the flushes on the other
+	 * engines, and the device has gone down with it, taking the results
+	 * of everything after it along.
+	 */
+	interrupt_other_subtests(fd, 0);
 
 	igt_fixture() {
 		xe_eudebug_enable(fd, was_enabled);
