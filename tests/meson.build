@@ -361,6 +361,15 @@ intel_xe_progs = [
         'xe_tlb',
 ]
 
+intel_xe_eudebug_progs = [
+	'xe_eudebug',
+]
+
+if build_xe_eudebug
+	build_info += 'Xe EUdebug **experimental** tests enabled.'
+	intel_xe_progs += intel_xe_eudebug_progs
+endif
+
 if have_libnl
         intel_xe_progs += 'xe_err_injection'
 endif
