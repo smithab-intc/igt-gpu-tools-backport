@@ -2425,6 +2425,96 @@ struct other_job {
 /* The gpu writes the exec user fence, so it lives in the bo, after the batch */
 #define OTHER_JOB_UFENCE_OFFSET	0x100
 
+/* An empty batch on @hwe, on a vm created with @vm_flags */
+static void other_job_prepare(struct other_job *job,
+			      struct drm_xe_engine_class_instance *hwe,
+			      uint32_t vm_flags)
+{
+	uint64_t size;
+
+	memset(job, 0, sizeof(*job));
+	job->fd = drm_open_driver(DRIVER_XE);
+	job->addr = 0x1a0000;
+	job->lr = vm_flags & DRM_XE_VM_CREATE_FLAG_LR_MODE;
+	size = xe_bb_size(job->fd, SZ_4K);
+	job->size = size;
+
+	job->vm = xe_vm_create(job->fd, vm_flags, 0);
+	job->bo = xe_bo_create(job->fd, job->vm, size,
+			       vram_if_possible(job->fd, hwe->gt_id),
+			       DRM_XE_GEM_CREATE_FLAG_NEEDS_VISIBLE_VRAM);
+	job->map = xe_bo_map(job->fd, job->bo, size);
+	job->map[0] = MI_BATCH_BUFFER_END;
+
+	job->sync.flags = DRM_XE_SYNC_FLAG_SIGNAL;
+	if (job->lr) {
+		/* A long-running vm signals user fences only */
+		job->ufence = aligned_alloc(xe_get_default_alignment(job->fd),
+					    xe_get_default_alignment(job->fd));
+		igt_assert(job->ufence);
+		job->ufence[0] = 0;
+		job->sync.type = DRM_XE_SYNC_TYPE_USER_FENCE;
+		job->sync.addr = to_user_pointer(job->ufence);
+		job->sync.timeline_value = USER_FENCE_VALUE;
+		xe_vm_bind_async(job->fd, job->vm, 0, job->bo, 0, job->addr, size,
+				 &job->sync, 1);
+		xe_wait_ufence(job->fd, job->ufence, USER_FENCE_VALUE, 0, FIVE_SEC);
+		job->exec_ufence = (void *)job->map + OTHER_JOB_UFENCE_OFFSET;
+		job->exec_ufence[0] = 0;
+		job->sync.addr = job->addr + OTHER_JOB_UFENCE_OFFSET;
+	} else {
+		xe_vm_bind_sync(job->fd, job->vm, job->bo, 0, job->addr, size);
+		job->sync.type = DRM_XE_SYNC_TYPE_SYNCOBJ;
+		job->sync.handle = syncobj_create(job->fd, 0);
+	}
+
+	job->exec_queue = xe_exec_queue_create(job->fd, job->vm, hwe, 0);
+}
+
+/* Thread: submit the job and wait for it, recording the error and the time */
+static void *other_job_run(void *arg)
+{
+	struct other_job *job = arg;
+	struct timespec ts = {};
+	int64_t timeout = OTHER_JOB_TIMEOUT_S * NSEC_PER_SEC;
+
+	igt_gettime(&ts);
+	job->err = xe_exec_sync_failable(job->fd, job->exec_queue, job->addr,
+					 &job->sync, 1);
+	if (!job->err && job->lr)
+		job->err = __xe_wait_ufence(job->fd, job->exec_ufence, USER_FENCE_VALUE,
+					    job->exec_queue, &timeout);
+	else if (!job->err)
+		job->err = syncobj_wait_err(job->fd, &job->sync.handle, 1,
+					    INT64_MAX, 0);
+	job->ns = igt_nsec_elapsed(&ts);
+	igt_gettime(&job->done);
+
+	return NULL;
+}
+
+static void other_job_fini(struct other_job *job)
+{
+	xe_exec_queue_destroy(job->fd, job->exec_queue);
+	if (!job->lr)
+		syncobj_destroy(job->fd, job->sync.handle);
+	munmap(job->map, job->size);
+	gem_close(job->fd, job->bo);
+	xe_vm_destroy(job->fd, job->vm);
+	free(job->ufence);
+	drm_close_driver(job->fd);
+}
+
+static struct drm_xe_engine_class_instance *pick_copy(int fd, int gt)
+{
+	struct drm_xe_engine_class_instance *hwe;
+
+	xe_for_each_engine(fd, hwe)
+		if (hwe->engine_class == DRM_XE_ENGINE_CLASS_COPY && hwe->gt_id == gt)
+			return hwe;
+
+	return NULL;
+}
 
 /*
  * The debugger checks the held workload this long after it stopped: past the
@@ -2433,6 +2523,181 @@ struct other_job {
  */
 #define HELD_CHECK_S	7ull
 
+/*
+ * Check that the debugger still controls the held workload: the threads of
+ * the first attention are still stopped, and its batch reads back through
+ * the vm.
+ */
+static void check_held_workload(struct xe_eudebug_session *s)
+{
+	struct online_debug_data *data = s->priv;
+	struct drm_xe_eudebug_event *event;
+	struct drm_xe_eudebug_event_eu_attention *att;
+	struct gpgpu_shader *kernel;
+	uint32_t bitmask_size;
+	uint8_t *bitmask;
+	uint8_t *bb;
+	uint64_t bb_offset;
+	size_t bb_size;
+	int vm_fd;
+	int ret, i;
+
+	pthread_mutex_lock(&data->mutex);
+	event = igt_memdup(data->exception_event, data->exception_event->len);
+	vm_fd = data->vm_fd;
+	bb_offset = data->bb_offset;
+	bb_size = data->bb_size;
+	pthread_mutex_unlock(&data->mutex);
+
+	igt_assert_eq(event->type, DRM_XE_EUDEBUG_EVENT_EU_ATTENTION);
+	att = (void *)event;
+	bitmask_size = att->bitmask_size;
+	bitmask = calloc(1, bitmask_size);
+
+	igt_assert(bitmask);
+	ret = __eu_ctl(s->debugger->fd, att->exec_queue_handle, att->lrc_handle,
+		       bitmask, &bitmask_size, DRM_XE_EUDEBUG_EU_CONTROL_CMD_STOPPED,
+		       NULL);
+	igt_assert_f(!ret, "Debugger lost the held workload: EU control failed with %s, "
+		     "its exec queue was banned\n", strerror(-ret));
+	igt_assert_eq(bitmask_size, att->bitmask_size);
+	for (i = 0; i < bitmask_size; i++)
+		igt_assert_f(!(att->bitmask[i] & ~bitmask[i]),
+			     "Threads stopped on the breakpoint run again before the resume\n");
+	free(bitmask);
+
+	igt_assert(vm_fd != -1 && bb_size);
+	bb = malloc(bb_size);
+	igt_assert(bb);
+	igt_assert_f(pread(vm_fd, bb, bb_size, bb_offset) == bb_size,
+		     "Debugger cannot read the held workload's batch\n");
+	kernel = get_shader(data);
+	igt_assert_f(memmem(bb, bb_size, kernel->code, kernel->size * sizeof(uint32_t)),
+		     "Held workload's kernel not found in its batch\n");
+
+	gpgpu_shader_destroy(kernel);
+	free(bb);
+	free(event);
+}
+
+/**
+ * SUBTEST: breakpoint-held-alone
+ * Functionality: EUdebug preemption timeout
+ * Description:
+ *	Hold a workload on a breakpoint for longer than the kernel's 5 s
+ *	suspend limit. While it is held, check that the debugger still sees
+ *	its threads stopped and reads its batch through the vm, then resume
+ *	it and check that it completes without its exec queue being banned.
+ *
+ * SUBTEST: breakpoint-held-plain-vm-same-engine
+ * Functionality: EUdebug preemption timeout
+ * Description:
+ *	As breakpoint-held-alone, with another client submitting a dma-fence
+ *	job from a vm not in long-running mode on the same engine while the
+ *	workload is held. The kernel switches the engine group to dma-fence
+ *	mode for it, which suspends the held workload. Check that the
+ *	debugger keeps control of the workload and it is not banned. Whether
+ *	the job should wait for the resume or fail is not decided, so its
+ *	outcome is only reported.
+ *
+ * SUBTEST: breakpoint-held-lr-vm-same-engine
+ * Functionality: EUdebug preemption timeout
+ * Description:
+ *	As breakpoint-held-plain-vm-same-engine, with the job from a
+ *	long-running vm not in fault mode. Like a plain vm, such a vm runs
+ *	its jobs in the dma-fence mode of the engine group, so the kernel
+ *	suspends the held workload for it. Check that the debugger keeps
+ *	control of the workload and it is not banned; the job's outcome is
+ *	only reported.
+ *
+ * SUBTEST: breakpoint-held-fault-vm-same-engine
+ * Functionality: EUdebug preemption timeout
+ * Description:
+ *	As breakpoint-held-alone, with another client submitting a job from a
+ *	vm in fault mode on the same engine while the workload is held.
+ *	Check that the job completes, and that the held workload is not
+ *	banned.
+ *
+ * SUBTEST: breakpoint-held-plain-vm-copy-engine
+ * Functionality: EUdebug preemption timeout
+ * Description:
+ *	As breakpoint-held-alone, with another client submitting a dma-fence
+ *	job from a vm not in long-running mode on a copy engine of the same
+ *	gt while the workload is held. Check that the job completes, and that
+ *	the held workload is not banned.
+ */
+static void test_breakpoint_held(int fd, struct drm_xe_engine_class_instance *hwe,
+				 struct drm_xe_engine_class_instance *other_hwe,
+				 uint32_t other_vm_flags, bool other_may_fail)
+{
+	uint64_t flags = SHADER_BREAKPOINT | TRIGGER_RESUME_DELAYED;
+	struct xe_eudebug_session *s;
+	struct online_debug_data *data;
+	struct other_job job;
+	bool stopped = false;
+
+	s = online_session_create(fd, hwe, flags, NULL);
+	data = s->priv;
+
+	online_add_debug_data_triggers(s);
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EU_ATTENTION,
+					save_first_exception_trigger);
+	online_add_attention_triggers(s, eu_attention_resume_trigger);
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+					ufence_ack_trigger);
+
+	xe_eudebug_session_start(s);
+
+	igt_until_timeout(30) {
+		pthread_mutex_lock(&data->mutex);
+		stopped = data->exception_event;
+		pthread_mutex_unlock(&data->mutex);
+		if (stopped)
+			break;
+		usleep(10 * 1000);
+	}
+	igt_assert_f(stopped, "Workload did not stop on the breakpoint\n");
+
+	if (other_hwe) {
+		other_job_prepare(&job, other_hwe, other_vm_flags);
+		igt_assert(!pthread_create(&job.thread, NULL, other_job_run, &job));
+	}
+
+	while (igt_nsec_elapsed(&data->exception_arrived) < HELD_CHECK_S * NSEC_PER_SEC)
+		usleep(10 * 1000);
+
+	check_held_workload(s);
+	igt_assert_f(igt_nsec_elapsed(&data->exception_arrived) <
+		     MAX_PREEMPT_TIMEOUT * NSEC_PER_SEC,
+		     "Held workload checked too late, after its resume\n");
+
+	if (other_hwe)
+		pthread_join(job.thread, NULL);
+
+	xe_eudebug_session_finish(s);
+
+	if (other_hwe)
+		igt_info("Other client's job on %s%d: %s after %.2f s, %s the resume\n",
+			 xe_engine_class_string(other_hwe->engine_class),
+			 other_hwe->engine_instance,
+			 job.err ? strerror(-job.err) : "done",
+			 (double)job.ns / NSEC_PER_SEC,
+			 igt_time_elapsed(&data->resumed, &job.done) > 0 ? "after" : "before");
+
+	igt_assert_f(data->last_eu_control_seqno != 0,
+		     "Workload with breakpoint has ended without resume!\n");
+	igt_assert_f(!data->exec_queue_banned,
+		     "Held workload's exec queue was banned\n");
+	if (other_hwe) {
+		if (!other_may_fail)
+			igt_assert_f(!job.err, "Other client's job failed with %s\n",
+				     strerror(-job.err));
+		other_job_fini(&job);
+	}
+	online_session_check(s);
+
+	online_session_destroy(s);
+}
 
 /**
  * SUBTEST: reset-with-attention
@@ -3465,6 +3730,25 @@ int igt_main()
 
 	test_gt_render_or_compute("preempt-breakpoint", fd, hwe)
 		test_preemption(fd, hwe);
+
+	test_gt_render_or_compute("breakpoint-held-alone", fd, hwe)
+		test_breakpoint_held(fd, hwe, NULL, 0, false);
+
+	test_gt_render_or_compute("breakpoint-held-plain-vm-same-engine", fd, hwe)
+		test_breakpoint_held(fd, hwe, hwe, 0, true);
+
+	test_gt_render_or_compute("breakpoint-held-lr-vm-same-engine", fd, hwe)
+		test_breakpoint_held(fd, hwe, hwe, DRM_XE_VM_CREATE_FLAG_LR_MODE, true);
+
+	test_gt_render_or_compute("breakpoint-held-fault-vm-same-engine", fd, hwe)
+		test_breakpoint_held(fd, hwe, hwe, XE_EUDEBUG_VM_FLAGS, false);
+
+	test_gt_render_or_compute("breakpoint-held-plain-vm-copy-engine", fd, hwe) {
+		struct drm_xe_engine_class_instance *copy = pick_copy(fd, hwe->gt_id);
+
+		igt_require_f(copy, "No copy engine on gt%d\n", hwe->gt_id);
+		test_breakpoint_held(fd, hwe, copy, 0, false);
+	}
 
 	test_gt_render_or_compute("set-breakpoint", fd, hwe)
 		test_set_breakpoint_online(fd, hwe, SHADER_NOP | TRIGGER_UFENCE_SET_BREAKPOINT);
