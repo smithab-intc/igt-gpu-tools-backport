@@ -458,9 +458,7 @@ void xehp_gpgpu_fillfunc(int fd,
 	intel_bb_ptr_set(ibb, BATCH_STATE_SPLIT);
 
 	kernel = __xehp_gpgpu_kernel(fd, buf);
-	xehp_fill_interface_descriptor(ibb, buf, kernel->instr,
-				       kernel->size * 4, &idd);
-	gpgpu_shader_destroy(kernel);
+	xehp_fill_interface_descriptor(ibb, buf, kernel, &idd);
 
 	intel_bb_ptr_set(ibb, 0);
 
@@ -468,7 +466,8 @@ void xehp_gpgpu_fillfunc(int fd,
 	intel_bb_out(ibb, GEN7_PIPELINE_SELECT | GEN9_PIPELINE_SELECTION_MASK |
 		  PIPELINE_SELECT_GPGPU);
 	xehp_emit_state_base_address(ibb);
-	xehp_emit_state_compute_mode(ibb, false);
+	xehp_emit_state_compute_mode(ibb, kernel);
+	gpgpu_shader_destroy(kernel);
 	xehp_emit_state_binding_table_pool_alloc(ibb);
 	xehp_emit_cfe_state(ibb, THREADS);
 	xehp_emit_compute_walk(ibb, x, y, width, height, &idd, color);
@@ -498,9 +497,7 @@ void xe3p_gpgpu_fillfunc(int fd,
 	intel_bb_ptr_set(ibb, BATCH_STATE_SPLIT);
 
 	kernel = __xe3p_gpgpu_kernel(fd);
-	xe3p_fill_interface_descriptor(ibb, buf, kernel->instr,
-				       kernel->size * 4, &idd);
-	gpgpu_shader_destroy(kernel);
+	xe3p_fill_interface_descriptor(ibb, kernel, &idd);
 
 	intel_bb_ptr_set(ibb, 0);
 
@@ -508,7 +505,8 @@ void xe3p_gpgpu_fillfunc(int fd,
 	intel_bb_out(ibb, GEN7_PIPELINE_SELECT | GEN9_PIPELINE_SELECTION_MASK |
 		  PIPELINE_SELECT_GPGPU);
 	xe3p_emit_state_base_address(ibb);
-	xehp_emit_state_compute_mode(ibb, false);
+	xehp_emit_state_compute_mode(ibb, kernel);
+	gpgpu_shader_destroy(kernel);
 	xe3p_emit_fill_compute_walk2(ibb, buf->width * buf->bpp / 8, buf->height,
 				     xe_canonical_va(fd, buf->addr.offset),
 				     x, y, width, height, &idd, color);

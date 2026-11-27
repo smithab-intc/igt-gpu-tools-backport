@@ -22,6 +22,7 @@
  *
  */
 
+#include "gpgpu_shader.h"
 #include "gpu_cmds.h"
 #include "intel_mocs.h"
 #include "xe/xe_util.h"
@@ -880,20 +881,16 @@ void xelp_emit_vfe_state(struct intel_bb *ibb, uint32_t threads,
 			      curbe_size, legacy_mode);
 }
 
-/*
- * XEHP
- */
 void
 xehp_fill_interface_descriptor(struct intel_bb *ibb,
 			       struct intel_buf *dst,
-			       const uint32_t kernel[][4],
-			       size_t size,
+			       const struct gpgpu_shader *shdr,
 			       struct xehp_interface_descriptor_data *idd)
 {
 	uint32_t binding_table_offset, kernel_offset;
 
 	binding_table_offset = fill_binding_table(ibb, dst);
-	kernel_offset = gen7_fill_kernel(ibb, kernel, size);
+	kernel_offset = gen7_fill_kernel(ibb, shdr->instr, 4 * shdr->size);
 
 	memset(idd, 0, sizeof(*idd));
 	idd->desc0.kernel_start_pointer = (kernel_offset >> 6);
@@ -912,14 +909,12 @@ xehp_fill_interface_descriptor(struct intel_bb *ibb,
 
 void
 xe3p_fill_interface_descriptor(struct intel_bb *ibb,
-			       struct intel_buf *dst,
-			       const uint32_t kernel[][4],
-			       size_t size,
+			       const struct gpgpu_shader *shdr,
 			       struct xe3p_interface_descriptor_data *idd)
 {
 	uint64_t kernel_offset;
 
-	kernel_offset = gen7_fill_kernel(ibb, kernel, size);
+	kernel_offset = gen7_fill_kernel(ibb, shdr->instr, 4 * shdr->size);
 	kernel_offset += ibb->batch_offset;
 	kernel_offset = xe_canonical_va(ibb->fd, kernel_offset);
 
@@ -1013,14 +1008,14 @@ xehp_emit_cfe_state(struct intel_bb *ibb, uint32_t threads)
 	intel_bb_out(ibb, 0);
 }
 
-void
-xehp_emit_state_compute_mode(struct intel_bb *ibb, bool vrt)
+void xehp_emit_state_compute_mode(struct intel_bb *ibb, struct gpgpu_shader *shdr)
 {
-
 	uint32_t dword_length = intel_graphics_ver(ibb->devid) >= IP_VER(20, 0);
 
 	intel_bb_out(ibb, XEHP_STATE_COMPUTE_MODE | dword_length);
-	intel_bb_out(ibb, vrt ? (0x10001) << 10 : 0); /* Enable variable number of threads */
+	intel_bb_out(ibb, (shdr->vrt != VRT_DISABLED)
+				? (0x10001 << 10) /* Enable variable number of threads */
+				: 0);
 
 	if (dword_length)
 		intel_bb_out(ibb, 0);
