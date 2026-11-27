@@ -77,7 +77,7 @@ static struct gpgpu_shader *get_shader(int fd, enum shader_type shader_type)
 
 	shader = gpgpu_shader_create(fd);
 	if (shader_type == SHADER_INV_INSTR_WALKER_ENABLED)
-		shader->illegal_opcode_exception_enable = true;
+		shader->exception_config |= SHADER_EXCEPTION_INVALID_INSTR;
 
 	gpgpu_shader__write_dword(shader, SHADER_CANARY, 0);
 
