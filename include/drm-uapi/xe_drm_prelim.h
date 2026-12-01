@@ -34,7 +34,7 @@
  */
 #define PRELIM_DRM_XE_VALUE(val)		((val) & PRELIM_DRM_XE_VALUE_MASK)
 
-#define PRELIM_DRM_XE_EUDEBUG_CONNECT		0x59
+#define PRELIM_V2_DRM_XE_EUDEBUG_CONNECT		0x58 /* PRELIM_DRM_XE_EUDEBUG_CONNECT was 0x59 - dropped. */
 
 #define PRELIM_DRM_XE_MAMQ_HANDLE_TO_FD        0x55
 #define PRELIM_DRM_XE_MAMQ_FD_TO_HANDLE        0x54
@@ -88,8 +88,8 @@ enum prelim_drm_xe_observation_type {
 /* BEGIN: EU debug, in sync with the KMD include/uapi/drm/xe_drm_prelim.h */
 
 
-#define PRELIM_DRM_IOCTL_XE_EUDEBUG_CONNECT \
-	DRM_IOW(DRM_COMMAND_BASE + PRELIM_DRM_XE_EUDEBUG_CONNECT, struct prelim_drm_xe_eudebug_connect)
+#define PRELIM_DRM_IOCTL_V2_XE_EUDEBUG_CONNECT \
+	DRM_IOW(DRM_COMMAND_BASE + PRELIM_V2_DRM_XE_EUDEBUG_CONNECT, struct prelim_v2_drm_xe_eudebug_connect)
 
 /**
  * struct prelim_drm_xe_vm_bind_op_ext_debug_data - debug data extension struct for
@@ -192,7 +192,7 @@ struct prelim_drm_xe_vm_bind_op_ext_debug_data {
 #define     PRELIM_DRM_XE_EXEC_QUEUE_EUDEBUG_FLAG_PAGEFAULT_ENABLE	(1 << 1)
 
 /**
- * struct prelim_drm_xe_eudebug_connect - Input of &PRELIM_DRM_IOCTL_XE_EUDEBUG_CONNECT
+ * struct prelim_v2_drm_xe_eudebug_connect - Input of &PRELIM_DRM_IOCTL_XE_EUDEBUG_CONNECT
  *
  * This structure is used to connect to an eudebug interface of target drm file.
  *
@@ -204,7 +204,7 @@ struct prelim_drm_xe_vm_bind_op_ext_debug_data {
  * The ioctl waits for the target's resource ioctls in flight to finish,
  * and fails with -EINTR if a fatal signal arrives meanwhile.
  */
-struct prelim_drm_xe_eudebug_connect {
+struct prelim_v2_drm_xe_eudebug_connect {
 	/** @extensions: Pointer to the first extension struct, if any */
 	__u64 extensions;
 

@@ -740,13 +740,13 @@ static void assert_eudebug_uapi_match(int debugfd)
 
 static int __xe_eudebug_connect_fd(int my_fd, int target_fd, uint32_t flags)
 {
-	struct prelim_drm_xe_eudebug_connect param = {
+	struct prelim_v2_drm_xe_eudebug_connect param = {
 		.flags = flags,
 		.fd = target_fd,
 	};
 	int debugfd;
 
-	debugfd = igt_ioctl(my_fd, PRELIM_DRM_IOCTL_XE_EUDEBUG_CONNECT, &param);
+	debugfd = igt_ioctl(my_fd, PRELIM_DRM_IOCTL_V2_XE_EUDEBUG_CONNECT, &param);
 
 	if (debugfd < 0)
 		return -errno;
@@ -1549,11 +1549,11 @@ out:
  */
 bool xe_eudebug_debugger_available(int fd)
 {
-	struct prelim_drm_xe_eudebug_connect param = { 0, };
+	struct prelim_v2_drm_xe_eudebug_connect param = { 0, };
 	int debugfd;
 
 	param.fd = fd;
-	debugfd = igt_ioctl(fd, PRELIM_DRM_IOCTL_XE_EUDEBUG_CONNECT, &param);
+	debugfd = igt_ioctl(fd, PRELIM_DRM_IOCTL_V2_XE_EUDEBUG_CONNECT, &param);
 	if (debugfd >= 0)
 		close(debugfd);
 

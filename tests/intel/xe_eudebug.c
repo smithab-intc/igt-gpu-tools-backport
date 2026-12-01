@@ -592,11 +592,11 @@ static int poll_event(int fd, int timeout_ms)
 	return ret == 1 && (p.revents & POLLIN);
 }
 
-static int __debug_connect(int fd, int *debugfd, struct prelim_drm_xe_eudebug_connect *param)
+static int __debug_connect(int fd, int *debugfd, struct prelim_v2_drm_xe_eudebug_connect *param)
 {
 	int ret = 0;
 
-	*debugfd = igt_ioctl(fd, PRELIM_DRM_IOCTL_XE_EUDEBUG_CONNECT, param);
+	*debugfd = igt_ioctl(fd, PRELIM_DRM_IOCTL_V2_XE_EUDEBUG_CONNECT, param);
 
 	if (*debugfd < 0) {
 		ret = -errno;
@@ -625,7 +625,7 @@ static int __debug_connect(int fd, int *debugfd, struct prelim_drm_xe_eudebug_co
  */
 static void test_connect(int fd, unsigned int flags)
 {
-	struct prelim_drm_xe_eudebug_connect param = {};
+	struct prelim_v2_drm_xe_eudebug_connect param = {};
 	int debugfd, ret, render_fd, target_fd;
 	pid_t *pid;
 
@@ -757,7 +757,7 @@ static void require_unrestricted_ptrace(void)
 
 static void test_connect_user(int fd)
 {
-	struct prelim_drm_xe_eudebug_connect param = {};
+	struct prelim_v2_drm_xe_eudebug_connect param = {};
 	struct passwd *pwd, *pwd2;
 	const char *user1 = "lp";
 	const char *user2 = "mail";
@@ -902,7 +902,7 @@ static void test_connect_user(int fd)
  */
 static void test_close(int fd)
 {
-	struct prelim_drm_xe_eudebug_connect param = { 0,  };
+	struct prelim_v2_drm_xe_eudebug_connect param = { 0,  };
 	int debug_fd1, debug_fd2;
 	int fd2, target_fd = -1;
 	pid_t *pid;
