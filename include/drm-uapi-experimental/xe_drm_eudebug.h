@@ -29,6 +29,7 @@ extern "C" {
 
 #define   DRM_XE_EXEC_QUEUE_SET_PROPERTY_EUDEBUG		7
 #define     DRM_XE_EXEC_QUEUE_EUDEBUG_FLAG_ENABLE		(1 << 0)
+#define     DRM_XE_EXEC_QUEUE_EUDEBUG_FLAG_PAGEFAULT_ENABLE	(1 << 1)
 
 /* ... */
 
@@ -97,6 +98,7 @@ struct drm_xe_eudebug_event {
 #define DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE	6
 #define DRM_XE_EUDEBUG_EVENT_EU_ATTENTION	7
 #define DRM_XE_EUDEBUG_EVENT_PAGEFAULT		8
+#define DRM_XE_EUDEBUG_EVENT_SYNC_HOST		9
 #define DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE_PLACEMENTS	10
 
 	/** @flags: Flags */
@@ -372,12 +374,16 @@ struct drm_xe_eudebug_vm_open {
  * *DRM_XE_EUDEBUG_EU_CONTROL_CMD_RESUME*
  *  resumes the threads whose bit is set in the bitmask.
  *
+ * *DRM_XE_EUDEBUG_EU_CONTROL_CMD_UNLOCK*
+ *  unlocks exec_queue:lrc after a sync-host event (per-context debug).
+ *
  */
 struct drm_xe_eudebug_eu_control {
 	/** @cmd: Command for execution units */
 #define DRM_XE_EUDEBUG_EU_CONTROL_CMD_INTERRUPT_ALL	0
 #define DRM_XE_EUDEBUG_EU_CONTROL_CMD_STOPPED		1
 #define DRM_XE_EUDEBUG_EU_CONTROL_CMD_RESUME		2
+#define DRM_XE_EUDEBUG_EU_CONTROL_CMD_UNLOCK		3
 	__u32 cmd;
 
 	/** @flags: Flags, must be set to zero */
@@ -493,6 +499,12 @@ struct drm_xe_eudebug_event_pagefault {
 	 * :c:member:`drm_xe_eudebug_event_eu_attention.bitmask`.
 	 */
 	__u8 bitmask[];
+};
+
+struct drm_xe_eudebug_event_sync_host {
+	struct drm_xe_eudebug_event base;
+	__u64 exec_queue_handle;
+	__u64 lrc_handle;
 };
 
 struct drm_xe_eudebug_event_exec_queue_placements {
