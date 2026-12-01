@@ -188,7 +188,14 @@ struct online_debug_data {
 	uint32_t pf_sip_entries;
 	uint32_t pf_started;
 	uint32_t pf_done;
+	/* per-thread faulting addresses recorded by the shader, Xe3p only */
+	bool pf_addr_recorded;
+	uint32_t pf_addrs_seen;
+	uint32_t pf_threads_raised;
+	bool pf_resolved;
+	bool pf_workload_done;
 	bool reset_done;
+	bool pf_halt_seen;
 };
 
 struct sip_arf_dump {
@@ -467,16 +474,41 @@ static struct dim_t surface_dimensions(int threads)
 	return ret;
 }
 
-/* The pagefault accounting area starts on the row after the steering row. */
-static uint32_t pf_area_row(int threads)
+/*
+ * The pagefault accounting area starts on the row after the steering row.
+ *
+ * On Xe3p the sip dumps the arf registers of every thread at the start of the
+ * target surface, sizeof(struct sip_arf_dump) per thread. That reaches well
+ * past the rows the legacy layout occupies, so when the shader records the
+ * faulting addresses the area has to be pushed clear of the dump.
+ */
+static uint32_t pf_area_row(int threads, bool arf_dump)
 {
-	return surface_dimensions(threads).y + 1;
+	struct dim_t s_dim = surface_dimensions(threads);
+	uint32_t row = s_dim.y + 1;
+
+	if (arf_dump)
+		row = max_t(uint32_t, row,
+			    DIV_ROUND_UP(threads * sizeof(struct sip_arf_dump), s_dim.x));
+
+	return row;
 }
 
 static bool pf_tracking(uint64_t flags, int gfx_ver)
 {
 	return flags & (SHADER_PAGEFAULT_READ | SHADER_PAGEFAULT_WRITE) &&
-	       gfx_ver >= 2000;
+	       gfx_ver >= 2000 && gfx_ver < 3500;
+}
+
+/*
+ * Xe3p surfaces a pagefault as a thread state change instead of a dedicated
+ * event, so the faulting address is not reported to the debugger. The shader
+ * records it per thread and the session check verifies it afterwards.
+ */
+static bool pf_addr_recording(uint64_t flags, int gfx_ver)
+{
+	return flags & (SHADER_PAGEFAULT_STORM | SHADER_PAGEFAULT_ONE_OF_MANY) &&
+	       gfx_ver >= 3500;
 }
 
 static struct intel_buf *create_uc_buf(int fd, int width, int height, uint64_t region)
@@ -743,6 +775,108 @@ static void emit_e64b_atomic_write_page_fault(struct gpgpu_shader *shdr, uint64_
 	)", lower_32_bits(addr), upper_32_bits(addr));
 }
 
+/*
+ * Each thread faults on a page of its own, at @addr + (thread id << @step).
+ *
+ * Xe3p reports the pagefault as a thread state change, so there is no event
+ * carrying the faulting address. Before taking the fault every thread stores
+ * the address it is about to touch into its own record in the accounting area,
+ * which lets the session check confirm that the threads hit distinct pages.
+ */
+static void emit_e64b_storm_page_fault(struct gpgpu_shader *shdr, uint64_t addr,
+				       uint32_t step, uint32_t area_row)
+{
+	igt_assert(shdr->gfx_ver >= 3500);
+	igt_assert_f((addr & 0x3) == 0, "address must be aligned to DWord!\n");
+
+	emit_iga64_code(shdr, e64b_storm_page_fault, R"(
+#if GFX_VER >= 3500
+	// r20.0 = thread id = dim.x * tgid.y + tgid.x
+(W)	mad (1)		r20.0<1>:ud	r0.1<0;0>:ud	r0.6<0;0>:ud	r1.4<0>:ud
+	// r21 = this thread's offset into the faulting range
+(W)	mov (8)		r21.0<1>:uq	0x0:uq
+(W)	shl (1)		r21.0<1>:uq	r20.0<0;1,0>:uq	ARG(2):ud
+	// r26 = the address this thread is going to fault on
+(W)	mov (8)		r26.0<1>:uq	0x0:uq
+(W)	mov (1)		r26.0<1>:ud	ARG(0):ud
+(W)	mov (1)		r26.1<1>:ud	ARG(1):ud
+(W)	add (1)		r26.0<1>:uq	r26.0<0;1,0>:uq	r21.0<0;1,0>:ud
+	// r22 = target address + pitch * area row + records offset
+(W)	mul (1)		r22.0<1>:ud	R1_TGT_WIDTH	ARG(3):ud
+(W)	mov (1)		r23.0<1>:uq	R1_TGT_ADDRESS
+(W)	add (1)		r22.0<1>:uq	r23.0<0;1,0>:uq	r22.0<0;1,0>:ud
+(W)	add (1)		r22.0<1>:uq	r22.0<0;1,0>:uq	ARG(4):ud
+	// scalar base = the accounting area, offset = this thread's record
+(W)	mov (1)		s0.0<1>:ud	r22.0<0;1,0>:ud
+(W)	mov (1)		s0.1<1>:ud	r22.1<0;1,0>:ud
+(W)	mov (8)		r30.0<1>:uq	0x0:uq
+(W)	shl (1)		r30.0<1>:ud	r20.0<0;1,0>:ud	ARG(5):ud
+	// record the low half of the faulting address, store.ugm.d32t.a64
+(W)	mov (8)		r27.0<1>:uq	0x0:uq
+(W)	mov (1)		r27.0<1>:ud	r26.0<0;1,0>:ud
+(W)	sendg.ugm (1)	null r30:1 r27:1 s0.0 0x29404
+	// record the high half of the faulting address
+(W)	add (1)		r30.0<1>:ud	r30.0<0;1,0>:ud	0x4:ud
+(W)	mov (1)		r27.0<1>:ud	r26.1<0;1,0>:ud
+(W)	sendg.ugm (1)	null r30:1 r27:1 s0.0 0x29404
+	// take the fault, scalar base = pf base, offset = this thread's
+(W)	mov (1)		s0.0<1>:ud	ARG(0):ud
+(W)	mov (1)		s0.1<1>:ud	ARG(1):ud
+(W)	mov (8)		r30.0<1>:uq	0x0:uq
+(W)	mov (1)		r30.0<1>:ud	r21.0<0;1,0>:ud
+	// load.ugm.d64t.a64.uc.uc.uc [src0]
+(W)	sendg.ugm (1)	r31 r30:1 null:0 s0.0 0x29c00
+#endif
+	)", lower_32_bits(addr), upper_32_bits(addr), step, area_row,
+	    PF_AREA_RECORDS, PF_RECORD_SHIFT);
+}
+
+/*
+ * Only the thread with id @pf_thread_number faults, on @addr. Like the storm
+ * variant the faulting thread records the address it touched, so the session
+ * check can confirm that exactly one thread, and the expected one, faulted.
+ */
+static void emit_e64b_one_of_many_page_fault(struct gpgpu_shader *shdr, uint64_t addr,
+					     uint32_t pf_thread_number, uint32_t area_row)
+{
+	igt_assert(shdr->gfx_ver >= 3500);
+	igt_assert_f((addr & 0x3) == 0, "address must be aligned to DWord!\n");
+
+	emit_iga64_code(shdr, e64b_one_of_many_page_fault, R"(
+#if GFX_VER >= 3500
+	// r20.0 = thread id = dim.x * tgid.y + tgid.x
+(W)	mad (1)		r20.0<1>:ud	r0.1<0;0>:ud	r0.6<0;0>:ud	r1.4<0>:ud
+	// r22 = target address + pitch * area row + records offset
+(W)	mul (1)		r22.0<1>:ud	R1_TGT_WIDTH	ARG(3):ud
+(W)	mov (1)		r23.0<1>:uq	R1_TGT_ADDRESS
+(W)	add (1)		r22.0<1>:uq	r23.0<0;1,0>:uq	r22.0<0;1,0>:ud
+(W)	add (1)		r22.0<1>:uq	r22.0<0;1,0>:uq	ARG(4):ud
+	// scalar base = the accounting area, offset = this thread's record
+(W)	mov (1)		s0.0<1>:ud	r22.0<0;1,0>:ud
+(W)	mov (1)		s0.1<1>:ud	r22.1<0;1,0>:ud
+(W)	mov (8)		r30.0<1>:uq	0x0:uq
+(W)	shl (1)		r30.0<1>:ud	r20.0<0;1,0>:ud	ARG(5):ud
+	// only the selected thread records and faults
+	cmp (1) (eq)f0.0 null<1>:ud	r20.0<0;1,0>:ud	ARG(2):ud
+	// record the low half of the faulting address, store.ugm.d32t.a64
+(W)	mov (8)		r27.0<1>:uq	0x0:uq
+(W)	mov (1)		r27.0<1>:ud	ARG(0):ud
+(W&f0.0) sendg.ugm (1)	null r30:1 r27:1 s0.0 0x29404
+	// record the high half of the faulting address
+(W)	add (1)		r30.0<1>:ud	r30.0<0;1,0>:ud	0x4:ud
+(W)	mov (1)		r27.0<1>:ud	ARG(1):ud
+(W&f0.0) sendg.ugm (1)	null r30:1 r27:1 s0.0 0x29404
+	// take the fault
+(W)	mov (1)		s0.0<1>:ud	ARG(0):ud
+(W)	mov (1)		s0.1<1>:ud	ARG(1):ud
+(W)	mov (8)		r30.0<1>:uq	0x0:uq
+	// load.ugm.d64t.a64.uc.uc.uc [src0]
+(W&f0.0) sendg.ugm (1)	r31 r30:1 null:0 s0.0 0x29c00
+#endif
+	)", lower_32_bits(addr), upper_32_bits(addr), pf_thread_number, area_row,
+	    PF_AREA_RECORDS, PF_RECORD_SHIFT);
+}
+
 /**
  * emit_e64b_store_arf:
  * @shdr: shader to be modified
@@ -995,6 +1129,7 @@ static struct gpgpu_shader *get_shader(struct online_debug_data *data)
 	struct dim_t s_dim = surface_dimensions(data->thread_count);
 	static struct gpgpu_shader *shader;
 	uint64_t pf_addr = xe_canonical_va(data->drm_fd, 0x1f000000);
+	uint64_t storm_addr = xe_canonical_va(data->drm_fd, BAD_OFFSET);
 
 	shader = online_shader_create(data->drm_fd, data->flags);
 
@@ -1022,6 +1157,17 @@ static struct gpgpu_shader *get_shader(struct online_debug_data *data)
 			emit_e64b_atomic_read_page_fault(shader, pf_addr);
 		else if (data->flags & SHADER_PAGEFAULT_ATOMIC_WRITE)
 			emit_e64b_atomic_write_page_fault(shader, pf_addr);
+		else if (data->flags & SHADER_PAGEFAULT_STORM) {
+			gpgpu_shader__write_dword(shader, SHADER_CANARY, 0);
+			emit_e64b_storm_page_fault(shader, storm_addr,
+						   data->pagefault_address_step,
+						   pf_area_row(data->thread_count, true));
+		} else if (data->flags & SHADER_PAGEFAULT_ONE_OF_MANY) {
+			gpgpu_shader__write_dword(shader, SHADER_CANARY, 0);
+			emit_e64b_one_of_many_page_fault(shader, storm_addr,
+							 data->pf_thread_number,
+							 pf_area_row(data->thread_count, true));
+		}
 	} else if (!(data->flags & TRIGGER_RESUME_SINGLE_WALK)) {
 		gpgpu_shader__write_dword(shader, SHADER_CANARY, 0);
 	}
@@ -1060,7 +1206,7 @@ static struct gpgpu_shader *get_shader(struct online_debug_data *data)
 	} else if ((data->flags & SHADER_PAGEFAULT) &&
 		   !(shader->exception_config & SHADER_EXCEPTION_PAGEFAULT)) {
 		if (pf_tracking(data->flags, shader->gfx_ver)) {
-			shader_pf_take_ticket(shader, pf_area_row(data->thread_count));
+			shader_pf_take_ticket(shader, pf_area_row(data->thread_count, false));
 			shader_pf_set_stage(shader, PF_STAGE_STARTED);
 		}
 
@@ -1108,7 +1254,7 @@ static void sip_pagefault(struct online_debug_data *data,
 			  struct gpgpu_shader *sip)
 {
 	if (pf_tracking(data->flags, sip->gfx_ver))
-		sip_pf_count_entry(sip, pf_area_row(data->thread_count));
+		sip_pf_count_entry(sip, pf_area_row(data->thread_count, false));
 
 	if (data->flags & (SHADER_PAGEFAULT_READ |
 			   SHADER_PAGEFAULT_WRITE |
@@ -2110,6 +2256,138 @@ static void sync_host_e64_resume_trigger(struct xe_eudebug_debugger *d,
 	count++;
 }
 
+/*
+ * On gen 35+ the pagefault is handled by the GuC. There is no pagefault event
+ * and no attention, the faulting context is simply halted and the debugger is
+ * told the state changed.
+ *
+ * Releasing such a thread takes the SIP handshake: the debugger marks
+ * thread_resume in the ARF dump and only then issues the eu control. Resuming
+ * a thread whose fault has not been resolved restarts it at the very
+ * instruction that faulted, so the client has to map the pages first,
+ * otherwise every resume faults anew.
+ *
+ * The event is raised on a state change, so it cannot be used to pace the
+ * release either: the threads do not all fault at once and the events are
+ * delivered before the SIP has dumped its ARF, which leaves nothing to trigger
+ * another event. The handshake is therefore pumped until the workload is
+ * through, from a thread of its own so that the debugger keeps draining its
+ * event queue in the meantime.
+ */
+struct pf_pump {
+	struct xe_eudebug_debugger *d;
+	uint64_t exec_queue_handle;
+	uint64_t lrc_handle;
+	pthread_t thread;
+	bool started;
+};
+
+static struct pf_pump pf_pump;
+
+static void *pf_pump_worker(void *arg)
+{
+	struct pf_pump *pump = arg;
+	struct xe_eudebug_debugger *d = pump->d;
+	struct online_debug_data *data = d->data;
+	bool resolved = false;
+
+	/*
+	 * The ARF dump lives in the target area, which is only known once the
+	 * bind debug data for it has been read, and reading it any earlier
+	 * just returns zeroes, so no thread ever looks halted.
+	 */
+	igt_for_milliseconds(XE_EUDEBUG_DEFAULT_TIMEOUT_SEC * MSEC_PER_SEC / 2) {
+		pthread_mutex_lock(&data->mutex);
+		resolved = (data->pf_resolved && data->target_size &&
+			    data->vm_fd != -1) || data->pf_workload_done;
+		pthread_mutex_unlock(&data->mutex);
+
+		if (resolved)
+			break;
+
+		usleep(1000);
+	}
+
+	igt_assert_f(resolved,
+		     "Timed out waiting for the pagefaults to be resolved and the target area\n");
+
+	pthread_mutex_lock(&data->mutex);
+	igt_gettime(&data->exception_arrived);
+	pthread_mutex_unlock(&data->mutex);
+
+	igt_for_milliseconds(XE_EUDEBUG_DEFAULT_TIMEOUT_SEC * MSEC_PER_SEC) {
+		bool done;
+		int marked;
+
+		pthread_mutex_lock(&data->mutex);
+		done = data->pf_workload_done;
+		pthread_mutex_unlock(&data->mutex);
+
+		/*
+		 * Not every thread necessarily halts, so the release is over
+		 * when the workload is through, not at a thread count.
+		 */
+		if (done)
+			break;
+
+		marked = set_resume_on_halted_thread(data, true);
+		if (marked < 0)
+			break;
+
+		if (!marked) {
+			usleep(1000);
+			continue;
+		}
+
+		data->thread_resumed += marked;
+		data->last_eu_control_seqno = eu_ctl_resume(d->master_fd, d->fd,
+							   pump->exec_queue_handle,
+							   pump->lrc_handle, NULL, 0);
+	}
+
+	igt_debug("released %d halted threads\n", data->thread_resumed);
+
+	return NULL;
+}
+
+static void sync_host_pf_resume_trigger(struct xe_eudebug_debugger *d,
+					struct drm_xe_eudebug_event *e)
+{
+	struct drm_xe_eudebug_event_sync_host *es = (void *) e;
+	struct online_debug_data *data = d->data;
+
+	/*
+	 * The client records the address it is about to fault on before it
+	 * issues the access, so it cannot tell a recorded fault from a taken
+	 * one. Mapping the page on the record alone races the access and can
+	 * resolve it before any thread halts, leaving the session with no
+	 * state change at all. The halt the debugger is told about here is the
+	 * proof the fault was really taken.
+	 */
+	pthread_mutex_lock(&data->mutex);
+	data->pf_halt_seen = true;
+	pthread_mutex_unlock(&data->mutex);
+
+	if (pf_pump.started)
+		return;
+
+	pf_pump.d = d;
+	pf_pump.exec_queue_handle = es->exec_queue_handle;
+	pf_pump.lrc_handle = es->lrc_handle;
+	pf_pump.started = true;
+
+	pthread_create(&pf_pump.thread, NULL, pf_pump_worker, &pf_pump);
+}
+
+static void pf_pump_join(void)
+{
+	if (!pf_pump.started)
+		return;
+
+	pthread_join(pf_pump.thread, NULL);
+	memset(&pf_pump, 0, sizeof(pf_pump));
+}
+
 static void sso_e64_resume_thread(struct online_debug_data *data,
 			      uint32_t thread_num,
 			      uint32_t flags)
@@ -2611,7 +2889,7 @@ static void bind_system_allocator(int fd, uint32_t vm)
 static void pf_collect(struct online_debug_data *data, int fd,
 		       struct intel_buf *buf, uint32_t hw_threads)
 {
-	uint64_t offset = (uint64_t)buf->surface[0].stride * pf_area_row(data->thread_count);
+	uint64_t offset = (uint64_t)buf->surface[0].stride * pf_area_row(data->thread_count, false);
 	uint32_t *ptr, *area, stage;
 
 	igt_assert_lte(offset + PF_AREA_RECORDS + hw_threads * PF_RECORD_SIZE, buf->size);
@@ -2630,6 +2908,117 @@ static void pf_collect(struct online_debug_data *data, int fd,
 	}
 
 	munmap(ptr, buf->size);
+}
+
+/*
+ * Collect the faulting addresses the shader recorded, one record per thread.
+ * Every thread of the storm is expected to have touched a page of its own, so
+ * each record has to hold the address derived from that thread's own id. The
+ * addresses are therefore distinct and strided by the configured step.
+ */
+static void pf_collect_addrs(struct online_debug_data *data, int fd,
+			     struct intel_buf *buf, uint32_t threads)
+{
+	uint64_t offset = (uint64_t)buf->surface[0].stride * pf_area_row(data->thread_count, true);
+	uint32_t *ptr, *area;
+
+	igt_assert_lte(offset + PF_AREA_RECORDS + threads * PF_RECORD_SIZE, buf->size);
+
+	ptr = xe_bo_mmap_ext(fd, buf->handle, buf->size, PROT_READ);
+	area = ptr + offset / sizeof(uint32_t);
+
+	for (uint32_t i = 0; i < threads; i++) {
+		uint32_t idx = (PF_AREA_RECORDS + i * PF_RECORD_SIZE) / sizeof(uint32_t);
+		uint64_t addr, expected;
+
+		addr = READ_ONCE(area[idx]) | ((uint64_t)READ_ONCE(area[idx + 1]) << 32);
+		if (!addr)
+			continue;
+
+		expected = BAD_OFFSET;
+		if (data->flags & SHADER_PAGEFAULT_STORM)
+			expected += (uint64_t)i << data->pagefault_address_step;
+
+		igt_debug("thread %u recorded pagefault address %#" PRIx64 "\n", i, addr);
+		igt_assert_eq_u64(addr, expected);
+		data->pf_addrs_seen++;
+	}
+
+	munmap(ptr, buf->size);
+}
+
+/*
+ * Xe3p halts the faulting thread and, on resume, restarts it at the very
+ * instruction that faulted. An unresolved fault therefore loops forever and
+ * the workload never completes, so the pages the threads fault on have to be
+ * mapped underneath them.
+ *
+ * Every thread records the address it is about to touch before faulting on it,
+ * which tells us how many of them got that far. Wait for all of them, so that
+ * the mapping does not land before a thread had the chance to fault, and only
+ * then map the whole faulting range.
+ */
+/*
+ * All the threads of a storm fault, each on a page of its own, while in the one
+ * of many case a single thread faults on the first page.
+ */
+static uint32_t pf_expected_faults(struct online_debug_data *data, uint32_t threads)
+{
+	return data->flags & SHADER_PAGEFAULT_STORM ? threads : 1;
+}
+
+static uint64_t pf_fault_range(int fd, struct online_debug_data *data, uint32_t threads)
+{
+	uint64_t pages = pf_expected_faults(data, threads);
+
+	return ALIGN(pages << data->pagefault_address_step, xe_get_default_alignment(fd));
+}
+
+static uint32_t pf_resolve_faults(struct xe_eudebug_client *c,
+				  struct online_debug_data *data,
+				  struct intel_buf *buf, uint32_t vm,
+				  uint32_t threads, uint32_t *bo_out)
+{
+	uint64_t offset = (uint64_t)buf->surface[0].stride * pf_area_row(threads, true);
+	const uint32_t expected = pf_expected_faults(data, threads);
+	const uint64_t range = pf_fault_range(c->fd, data, threads);
+	uint32_t *ptr, *area, raised = 0;
+
+	ptr = xe_bo_mmap_ext(c->fd, buf->handle, buf->size, PROT_READ);
+	area = ptr + offset / sizeof(uint32_t);
+
+	igt_for_milliseconds(c->timeout_ms / 4) {
+		raised = 0;
+		for (uint32_t i = 0; i < threads; i++) {
+			uint32_t idx = (PF_AREA_RECORDS + i * PF_RECORD_SIZE) / sizeof(uint32_t);
+
+			if (READ_ONCE(area[idx]) || READ_ONCE(area[idx + 1]))
+				raised++;
+		}
+
+		if (raised == expected && READ_ONCE(data->pf_halt_seen))
+			break;
+
+		usleep(1000);
+	}
+	munmap(ptr, buf->size);
+
+	igt_debug("%u/%u threads raised a pagefault, halt seen %d, mapping %#" PRIx64 "-%#" PRIx64 "\n",
+		  raised, expected, READ_ONCE(data->pf_halt_seen),
+		  (uint64_t)BAD_OFFSET, (uint64_t)BAD_OFFSET + range);
+
+	*bo_out = xe_bo_create(c->fd, vm, range,
+			       get_memory_region(c->fd, data->flags, TARGET_REGION_BITMASK), 0);
+
+	xe_eudebug_client_vm_bind_map_with_debug_data(c, vm, BAD_OFFSET, range, *bo_out, 0, NULL,
+						      DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_MODULE_AREA,
+						      0, NULL, 0);
+
+	pthread_mutex_lock(&data->mutex);
+	data->pf_resolved = true;
+	pthread_mutex_unlock(&data->mutex);
+
+	return raised;
 }
 
 static bool exec_queue_banned(int fd, uint32_t exec_queue)
@@ -2669,6 +3058,7 @@ static void run_online_client(struct xe_eudebug_client *c)
 	struct gpgpu_shader *sip, *shader;
 	struct intel_bb *ibb;
 	struct intel_buf *buf;
+	uint32_t pf_bo = 0;
 	uint32_t *ptr;
 	int vm_flags;
 
@@ -2686,14 +3076,18 @@ static void run_online_client(struct xe_eudebug_client *c)
 		s_dim.y++;
 	/* Additional memory for the pagefault accounting */
 	data->pf_tracked = pf_tracking(data->flags, shader->gfx_ver);
-	if (data->pf_tracked) {
-		uint32_t area_row = pf_area_row(threads);
+	data->pf_addr_recorded = pf_addr_recording(data->flags, shader->gfx_ver);
+	if (data->pf_tracked || data->pf_addr_recorded) {
+		uint32_t area_row = pf_area_row(threads, data->pf_addr_recorded);
 
 		igt_assert_lte(s_dim.y, area_row);
 		s_dim.y = area_row + DIV_ROUND_UP(PF_AREA_RECORDS +
 						  threads * data->num_threads_in_tg *
 						  PF_RECORD_SIZE, s_dim.x);
 	}
+	/* Xe3p raises the pagefault as an exception the context has to opt in to */
+	if (data->pf_addr_recorded)
+		ext.value |= DRM_XE_EXEC_QUEUE_EUDEBUG_FLAG_PAGEFAULT_ENABLE;
 	/* Additional memory for caching check */
 	if ((data->flags & SHADER_CACHING_SRAM) || (data->flags & SHADER_CACHING_VRAM))
 		s_dim.y += data->instruction_count;
@@ -2729,10 +3123,22 @@ static void run_online_client(struct xe_eudebug_client *c)
 	if (data->steering_control == STEERING_CONTROL_LOOP)
 		shader->bb_sync = false;
 
+	/*
+	 * The faulting threads only make progress once the pages they fault on
+	 * are mapped, and this is the thread that has to map them, so it must
+	 * not be the one waiting for the workload to finish.
+	 */
+	if (data->pf_addr_recorded)
+		shader->bb_sync = false;
+
 	gpgpu_shader_exec(ibb, buf, w_dim.x, w_dim.y, shader, sip, 0, 0);
 
 	gpgpu_shader_destroy(sip);
 	gpgpu_shader_destroy(shader);
+
+	if (data->pf_addr_recorded)
+		data->pf_threads_raised = pf_resolve_faults(c, data, buf, create.vm_id,
+							    threads, &pf_bo);
 
 	if (data->steering_control == STEERING_CONTROL_LOOP) {
 		uint32_t *steering;
@@ -2752,6 +3158,12 @@ static void run_online_client(struct xe_eudebug_client *c)
 	}
 
 	intel_bb_sync(ibb);
+
+	if (data->pf_addr_recorded) {
+		pthread_mutex_lock(&data->mutex);
+		data->pf_workload_done = true;
+		pthread_mutex_unlock(&data->mutex);
+	}
 
 	data->exec_queue_banned = exec_queue_banned(c->fd, create.exec_queue_id);
 
@@ -2785,9 +3197,18 @@ static void run_online_client(struct xe_eudebug_client *c)
 	if (data->pf_tracked)
 		pf_collect(data, c->fd, buf, threads * data->num_threads_in_tg);
 
+	if (data->pf_addr_recorded)
+		pf_collect_addrs(data, c->fd, buf, threads);
+
 	intel_bb_destroy(ibb);
 
 	xe_eudebug_client_exec_queue_destroy(c, &create);
+	if (pf_bo) {
+		uint64_t range = pf_fault_range(c->fd, data, threads);
+
+		xe_eudebug_client_vm_bind_unmap_with_debug_data(c, create.vm_id, BAD_OFFSET, range);
+		gem_close(c->fd, pf_bo);
+	}
 	xe_eudebug_client_vm_bind_debug_data_remove(c, create.vm_id, bb_offset, bb_size);
 	xe_eudebug_client_vm_bind_debug_data_remove(c, create.vm_id, target_offset, buf->size);
 	xe_eudebug_client_vm_destroy(c, create.vm_id);
@@ -3140,6 +3561,23 @@ static void online_session_check(struct xe_eudebug_session *s)
 		igt_assert_eq(data->thread_count, data->thread_hit_count);
 
 	igt_assert_eq(expect_exception, exception_raised);
+
+	if (flags & SHADER_PAGEFAULT && data->pf_addr_recorded) {
+		uint32_t expected = flags & SHADER_PAGEFAULT_STORM ? data->thread_count : 1;
+
+		/*
+		 * pf_collect_addrs() already asserted that every record holds
+		 * the address derived from that thread's own id, so the
+		 * addresses are distinct. All that is left is to confirm that
+		 * the expected number of threads actually faulted.
+		 */
+		igt_debug("%s(): threads %u, recorded pagefault addresses %u, expected %u, "
+			  "threads that raised a pagefault %u\n",
+			  __func__, data->thread_count, data->pf_addrs_seen, expected,
+			  data->pf_threads_raised);
+		igt_assert_eq_u32(data->pf_addrs_seen, expected);
+		igt_assert_eq_u32(data->pf_threads_raised, expected);
+	}
 
 	if (flags & SHADER_PAGEFAULT && data->pf_tracked) {
 		uint32_t hw_threads = data->thread_count * data->num_threads_in_tg;
@@ -3713,6 +4151,11 @@ static void test_pagefault_online(int fd, struct drm_xe_engine_class_instance *h
 {
 	struct xe_eudebug_session *s;
 	struct online_debug_data *data;
+	const uint32_t id = intel_get_drm_devid(fd);
+
+	igt_require_f(intel_gen(id) < 35 ||
+		      flags & (SHADER_PAGEFAULT_STORM | SHADER_PAGEFAULT_ONE_OF_MANY),
+		      "Pagefault WA test requires older than Xe3p.\n");
 
 	data = online_debug_data_create(fd, hwe, flags);
 	if (flags & SHADER_PAGEFAULT) {
@@ -3746,11 +4189,24 @@ static void test_pagefault_online(int fd, struct drm_xe_engine_class_instance *h
 	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
 					ufence_ack_trigger);
 
-	online_add_attention_triggers(s, eu_attention_resume_trigger);
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_PAGEFAULT,
-					pagefault_trigger);
+	/*
+	 * Xe3p halts the faulting context and reports the state change instead
+	 * of sending a pagefault event, so the fault is observed, and the
+	 * threads are released, through the sync host flow.
+	 */
+	if (intel_gen_per_context_eudebug(fd)) {
+		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+						sync_host_debug_trigger);
+		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+						sync_host_pf_resume_trigger);
+	} else {
+		online_add_attention_triggers(s, eu_attention_resume_trigger);
+		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_PAGEFAULT,
+						pagefault_trigger);
+	}
 
 	xe_eudebug_session_run(s);
+	pf_pump_join();
 	online_session_check(s);
 
 	online_session_destroy(s);
