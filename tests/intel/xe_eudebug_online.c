@@ -164,6 +164,11 @@ struct online_debug_data {
 	struct dim_t w_dim;
 	uint32_t pagefault_address_step; /* 4GB at most. */
 	bool acked;
+	enum {
+		STEERING_CONTROL_NONE,
+		STEERING_CONTROL_LOOP,
+		STEERING_CONTROL_END_LOOP,
+	} steering_control;
 	int debugger_detach_count;
 	/* per-thread pagefault accounting, filled in by the client */
 	bool pf_tracked;
@@ -171,6 +176,7 @@ struct online_debug_data {
 	uint32_t pf_sip_entries;
 	uint32_t pf_started;
 	uint32_t pf_done;
+	bool reset_done;
 };
 
 static uint32_t get_thread_space_address(struct online_debug_data *data, int thread)
@@ -874,6 +880,58 @@ static void eu_attention_reset_trigger(struct xe_eudebug_debugger *d,
 	xe_force_gt_reset_async(d->master_fd, data->hwe.gt_id);
 }
 
+/*
+ * The first sync host event arrives as soon as a single thread halts, while
+ * the rest of the dispatch is still on its way to the breakpoint. Resetting
+ * there kills the threads that have not stopped yet, which is not the state
+ * this test means to reset from: the client is then left with a workload that
+ * only partly ran, and none of the canaries it checks add up.
+ *
+ * Wait for the whole dispatch to stop before forcing the reset, the same way
+ * the resume path waits for all the exceptions of one breakpoint to be queued.
+ */
+static void sync_host_reset_trigger(struct xe_eudebug_debugger *d,
+				    struct drm_xe_eudebug_event *e)
+{
+	struct drm_xe_eudebug_event_sync_host *s = (void *) e;
+	struct online_debug_data *data = d->data;
+	struct dim_t w_dim = walker_dimensions(data->thread_count);
+	uint32_t *target;
+	int stopped = 0;
+
+	igt_debug("EVENT[%llu] sync-host with sync reset; exec_queue[%llu], "
+		  "lrc[%llu]\n", s->base.seqno,
+		  s->exec_queue_handle, s->lrc_handle);
+
+	if (data->reset_done)
+		return;
+
+	igt_assert(data->vm_fd != -1);
+	igt_assert(data->target_size != 0);
+
+	target = calloc(1, data->target_size);
+	igt_assert(target);
+
+	igt_for_milliseconds(STARTUP_TIMEOUT_MS) {
+		fsync(data->vm_fd);
+		vm_read_target(data, target, data->target_size, 0);
+
+		stopped = count_canaries_neq(target, w_dim, 0);
+		if (stopped == data->thread_count)
+			break;
+
+		usleep(1000);
+	}
+	free(target);
+
+	igt_debug("%d/%d threads stopped before the reset\n",
+		  stopped, data->thread_count);
+
+	data->reset_done = true;
+
+	xe_force_gt_reset_sync(d->master_fd, data->hwe.gt_id);
+}
+
 static void only_nth_set_bit(uint8_t *dst, uint8_t *src, int size, int n)
 {
 	int count = 0;
@@ -1255,6 +1313,110 @@ static void eu_attention_resume_single_step_trigger(struct xe_eudebug_debugger *
 			data->single_step_bitmask[i] &= ~att->bitmask[i];
 }
 
+/*
+ * Read, log, and skip all queued sync-host events.
+ *
+ * Intended to be called from within a sync-host trigger to
+ * drain queued sync-host events which may be generated
+ * in abundance.
+ * With this the debugger_worker_loop will see a single
+ * sync-host event and will call a single trigger for that.
+ * However all sync-host event will be logged in event's log.
+ */
+#define MAX_EVENT_SIZE (32 * 1024)
+static void read_queued_sync_host_events(struct xe_eudebug_debugger *d)
+{
+	struct drm_xe_eudebug_event_sync_host e = {};
+	struct pollfd p = { .events = POLLIN };
+	int ret;
+
+	p.fd = d->fd;
+	do {
+		/* No timeout, checking for queued data */
+		ret = poll(&p, 1, 0);
+
+		if (ret == -1) {
+			igt_info("%s(): poll failed with errno %d\n",
+				 __func__, errno);
+			break;
+		}
+
+		/* Timeout - no more sync-host queued */
+		if (!ret)
+			break;
+
+		if (ret == 1 && (p.revents & POLLIN)) {
+			e.base.type = DRM_XE_EUDEBUG_EVENT_READ;
+			e.base.flags = 0;
+			e.base.len = sizeof(e);
+
+			/*
+			 * While flood of SYNC_HOST event is expected
+			 * there could be a case where other events
+			 * may started to come to.
+			 * In all error cases simply exit. This is recoverable.
+			 */
+			if (ioctl(d->fd,
+				  DRM_XE_EUDEBUG_IOCTL_READ_EVENT,
+				  &e.base))
+				break;
+
+			++d->event_count;
+			xe_eudebug_event_log_write(d->log, &e.base);
+			/* The test is screwed already. Will fail */
+			igt_assert(e.base.type == DRM_XE_EUDEBUG_EVENT_SYNC_HOST);
+		}
+	} while(1);
+}
+
+static void sync_host_resume_single_step_trigger(struct xe_eudebug_debugger *d,
+						 struct drm_xe_eudebug_event *e)
+{
+	struct drm_xe_eudebug_event_sync_host *es = (void *) e;
+	struct online_debug_data *data = d->data;
+	const int threads = data->thread_count;
+	uint32_t val;
+
+	igt_assert(data->flags & TRIGGER_RESUME_PARALLEL_WALK);
+
+	if (data->steps_done >= SINGLE_STEP_COUNT)
+		return;
+
+	read_queued_sync_host_events(d);
+
+	get_aips_offset_table(data, threads);
+
+	if (data->stepped_threads_count != -1)
+		if (data->steps_done < SINGLE_STEP_COUNT) {
+			int stepped_threads_count_after_resume =
+				get_stepped_threads_count(data, threads);
+			igt_debug("Stepped threads after: %d\n",
+				  stepped_threads_count_after_resume);
+
+			if (stepped_threads_count_after_resume == threads) {
+				data->first_aip += 0x10;
+				data->steps_done++;
+			}
+
+			igt_debug("Shader steps: %d\n", data->steps_done);
+			igt_assert(data->stepped_threads_count == 0);
+			igt_assert(stepped_threads_count_after_resume == threads);
+		}
+
+	if (data->steps_done < SINGLE_STEP_COUNT) {
+		data->stepped_threads_count = get_stepped_threads_count(data, threads);
+		igt_debug("Stepped threads before: %d\n", data->stepped_threads_count);
+	}
+
+	val = data->steps_done < SINGLE_STEP_COUNT ? STEERING_SINGLE_STEP :
+							     STEERING_CONTINUE;
+	set_steering_flag(data, val);
+
+	data->last_eu_control_seqno = eu_ctl_resume(d->master_fd, d->fd,
+						    es->exec_queue_handle, es->lrc_handle,
+						    NULL, 0);
+}
+
 static void exec_queue_trigger(struct xe_eudebug_debugger *d,
 			       struct drm_xe_eudebug_event *e)
 {
@@ -1355,8 +1517,8 @@ overwrite_immediate_value_in_common_target_write(struct online_debug_data *data,
 	igt_assert_eq(vals_changed, 4);
 }
 
-static void eu_attention_resume_caching_trigger(struct xe_eudebug_debugger *d,
-						struct drm_xe_eudebug_event *e)
+static void sync_host_resume_caching_trigger(struct xe_eudebug_debugger *d,
+					     struct drm_xe_eudebug_event *e)
 {
 	struct online_debug_data *data = d->data;
 	uint32_t val, cur_ip = 0, next_bp;
@@ -1371,6 +1533,9 @@ static void eu_attention_resume_caching_trigger(struct xe_eudebug_debugger *d,
 
 	igt_for_milliseconds(STARTUP_TIMEOUT_MS) {
 		val = vm_read_target_u32(data, get_thread_space_address(data, 0));
+		/* SIP stores the ip unfenced, it may not have landed yet */
+		if (!val)
+			goto retry;
 		igt_debug("Waiting for all %d threads stopped at ip %#x\n", data->thread_count, val);
 		for (int i = 1; i < data->thread_count; ++i) {
 			mismatch_ip = vm_read_target_u32(data, get_thread_space_address(data, i));
@@ -1389,11 +1554,14 @@ static void eu_attention_resume_caching_trigger(struct xe_eudebug_debugger *d,
 		     val, mismatch_thread, mismatch_ip, data->steps_done,
 		     data->instruction_count + 2);
 
-	/* IPs are relative to Instruction Base Address. Bspec: 56626 */
-	cur_ip += data->bb_offset;
+	/* On older platforms IPs are relative to Instruction Base Address. Bspec: 56626 */
+	if (data->gfx_ver < 3500)
+		cur_ip += data->bb_offset;
+
+	read_queued_sync_host_events(d);
 
 	/*
-	 * Attention event should be raised for shader breakpoints on following stages:
+	 * Sync-host event should be called for shader breakpoints on following stages:
 	 * - preamble nop,
 	 * - instruction_count * write subshader,
 	 * - epilogue nop
@@ -1641,10 +1809,30 @@ static void run_online_client(struct xe_eudebug_client *c)
 
 	igt_nsec_elapsed(&ts);
 
+	if (data->steering_control == STEERING_CONTROL_LOOP)
+		shader->bb_sync = false;
+
 	gpgpu_shader_exec(ibb, buf, w_dim.x, w_dim.y, shader, sip, 0, 0);
 
 	gpgpu_shader_destroy(sip);
 	gpgpu_shader_destroy(shader);
+
+	if (data->steering_control == STEERING_CONTROL_LOOP) {
+		uint32_t *steering;
+		bool end_loop;
+
+		do {
+			usleep(10000);
+			pthread_mutex_lock(&data->mutex);
+			end_loop = data->steering_control == STEERING_CONTROL_END_LOOP;
+			pthread_mutex_unlock(&data->mutex);
+		} while (!end_loop);
+
+		ptr = xe_bo_mmap_ext(c->fd, buf->handle, buf->size, PROT_WRITE);
+		steering = ptr + get_shared_space_address(data) / sizeof(*ptr);
+		*steering = STEERING_END_LOOP;
+		munmap(ptr, buf->size);
+	}
 
 	intel_bb_sync(ibb);
 
@@ -2902,10 +3090,15 @@ static void test_reset_with_attention_online(int fd, struct drm_xe_engine_class_
 	data = online_debug_data_create(fd, hwe, flags);
 	s1 = xe_eudebug_session_create(fd, run_online_client, NULL, data);
 
+	/* The sync host reset path reads the target to see the dispatch stop. */
+	online_add_debug_data_triggers(s1);
 	xe_eudebug_debugger_add_trigger(s1->debugger, DRM_XE_EUDEBUG_EVENT_EU_ATTENTION,
 					eu_attention_reset_trigger);
 	xe_eudebug_debugger_add_trigger(s1->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
 					ufence_ack_trigger);
+	/* Per context debug */
+	xe_eudebug_debugger_add_trigger(s1->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+					sync_host_reset_trigger);
 
 	xe_eudebug_session_run(s1);
 	xe_eudebug_session_destroy(s1);
@@ -2915,6 +3108,9 @@ static void test_reset_with_attention_online(int fd, struct drm_xe_engine_class_
 					eu_attention_resume_trigger);
 	xe_eudebug_debugger_add_trigger(s2->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
 					ufence_ack_trigger);
+	/* Per context debug */
+	xe_eudebug_debugger_add_trigger(s2->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+					sync_host_resume_trigger);
 
 	xe_eudebug_session_run(s2);
 
@@ -3038,6 +3234,16 @@ static void test_interrupt_other_two_sessions(int fd, struct drm_xe_engine_class
 	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE,
 					exec_queue_trigger);
 
+	if (intel_gen_per_context_eudebug(fd)) {
+		/* Per context debug */
+		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+						sync_host_debug_trigger);
+		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+						sync_host_resume_trigger);
+		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+						save_first_exception_trigger);
+	}
+
 	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM, vm_open_trigger);
 	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
 						online_debug_data_trigger);
@@ -3057,6 +3263,16 @@ static void test_interrupt_other_two_sessions(int fd, struct drm_xe_engine_class
 
 	xe_eudebug_debugger_add_trigger(debugee_s->debugger, DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE,
 					exec_queue_trigger);
+
+	if (intel_gen_per_context_eudebug(fd)) {
+		/* Per context debug */
+		xe_eudebug_debugger_add_trigger(debugee_s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+						sync_host_debug_trigger);
+		xe_eudebug_debugger_add_trigger(debugee_s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+						sync_host_resume_trigger);
+		xe_eudebug_debugger_add_trigger(debugee_s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+						save_first_exception_trigger);
+	}
 
 	xe_eudebug_debugger_add_trigger(debugee_s->debugger, DRM_XE_EUDEBUG_EVENT_VM, vm_open_trigger);
 	xe_eudebug_debugger_add_trigger(debugee_s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
@@ -3080,17 +3296,30 @@ static void test_interrupt_other_two_sessions(int fd, struct drm_xe_engine_class
 	igt_assert_f(ret, "Timeout waiting for debugee workload submission.\n");
 	igt_debug("Second client started.\n");
 
-	/*
-	 * Interrupting the other client should fail, as the engine is held by
-	 * the first (debuggable) client running in runalone mode. It is found
-	 * as the active runalone context and the mismatch against the queue
-	 * we asked for gives -EBUSY.
-	 */
-	igt_assert_eq(__eu_ctl(debugee_s->debugger->fd,
-			       debugee_data->exec_queue_handle, debugee_data->lrc_handle,
-			       NULL, 0, DRM_XE_EUDEBUG_EU_CONTROL_CMD_INTERRUPT_ALL, NULL),
-		      flags & DISABLE_DEBUG_MODE ? -ENOENT : -EBUSY);
-	xe_force_gt_reset_async(s->debugger->master_fd, debugee_data->hwe.gt_id);
+	if (intel_gen_per_context_eudebug(fd)) {
+		/*
+		 * eu_ctl should succeed, workload will be interrupted once it will be scheduled,
+		 * ie. after end of previous runalone workload.
+		 */
+		eu_ctl(debugee_s->debugger->fd,
+		       debugee_data->exec_queue_handle, debugee_data->lrc_handle, NULL, 0,
+		       DRM_XE_EUDEBUG_EU_CONTROL_CMD_INTERRUPT_ALL);
+		ret = wait_for_exception(data, STARTUP_TIMEOUT_MS);
+		set_steering_flag(data, STEERING_END_LOOP);
+		igt_assert_f(ret, "Exception arrived for wrong context.\n");
+	} else {
+		/*
+		 * Interrupting the other client should fail, as the engine is held by
+		 * the first (debuggable) client running in runalone mode. It is found
+		 * as the active runalone context and the mismatch against the queue
+		 * we asked for gives -EBUSY.
+		 */
+		igt_assert_eq(__eu_ctl(debugee_s->debugger->fd,
+				       debugee_data->exec_queue_handle, debugee_data->lrc_handle,
+				       NULL, 0, DRM_XE_EUDEBUG_EU_CONTROL_CMD_INTERRUPT_ALL, NULL),
+			      flags & DISABLE_DEBUG_MODE ? -ENOENT : -EBUSY);
+		xe_force_gt_reset_async(s->debugger->master_fd, debugee_data->hwe.gt_id);
+	}
 
 	igt_debug("Waiting for first client to finish.\n");
 	xe_eudebug_client_wait_done(s->client);
@@ -3100,6 +3329,10 @@ static void test_interrupt_other_two_sessions(int fd, struct drm_xe_engine_class
 	wait_for_workload_start(debugee_data);
 	igt_debug("Workload started in debugee.\n");
 
+	if (intel_gen_per_context_eudebug(fd)) {
+		ret = wait_for_exception(debugee_data, 10 * STARTUP_TIMEOUT_MS);
+		igt_assert_f(!ret, "Timeout waiting for exception.\n");
+	}
 	set_steering_flag(debugee_data, STEERING_END_LOOP);
 	xe_eudebug_client_wait_done(debugee_s->client);
 	xe_eudebug_debugger_stop_worker(s->debugger);
@@ -3223,14 +3456,31 @@ static void test_interrupt_other(int fd, struct drm_xe_engine_class_instance *hw
 	uint64_t debugee_flags = SHADER_LOOP | DO_NOT_EXPECT_CANARIES |
 				 (flags & TARGET_REGION_BITMASK);
 	bool held = false;
+	int ret;
+
+	igt_skip_on_f(intel_gen_per_context_eudebug(fd) && flags & LOOP_END_STEERING,
+		      "per-context debug always ends the loops through steering\n");
 
 	s = online_session_create(fd, hwe, flags, NULL);
 	data = s->priv;
 
+	if (intel_gen_per_context_eudebug(fd))
+		data->steering_control = STEERING_CONTROL_LOOP;
+
 	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE,
 					exec_queue_trigger);
 
-	online_add_attention_triggers(s, eu_attention_resume_trigger);
+	if (intel_gen_per_context_eudebug(fd)) {
+		/* Per context debug */
+		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+						sync_host_debug_trigger);
+		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+						sync_host_resume_trigger);
+		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+						save_first_exception_trigger);
+	} else {
+		online_add_attention_triggers(s, eu_attention_resume_trigger);
+	}
 
 	online_add_debug_data_triggers(s);
 	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
@@ -3271,6 +3521,29 @@ static void test_interrupt_other(int fd, struct drm_xe_engine_class_instance *hw
 	/* With the first loop ended there is no runalone context left to find */
 	if (held) {
 		igt_debug("First loop ended, skipping the runalone check.\n");
+	} else if (intel_gen_per_context_eudebug(fd)) {
+		/*
+		 * eu_ctl should succeed, workload will be interrupted once it will be scheduled,
+		 * ie. after end of previous runalone workload.
+		 *
+		 * The setup ack does not mean the debugee submitted yet, and the
+		 * GuC refuses to interrupt a context it has not seen running,
+		 * so retry until it takes it.
+		 */
+		igt_for_milliseconds(STARTUP_TIMEOUT_MS) {
+			ret = __eu_ctl(s->debugger->fd,
+				       debugee_data->exec_queue_handle, debugee_data->lrc_handle,
+				       NULL, 0, DRM_XE_EUDEBUG_EU_CONTROL_CMD_INTERRUPT_ALL, NULL);
+			if (ret != -EINVAL)
+				break;
+			usleep(10 * 1000);
+		}
+		igt_assert_eq(ret, 0);
+		ret = wait_for_exception(data, STARTUP_TIMEOUT_MS);
+		pthread_mutex_lock(&data->mutex);
+		data->steering_control = STEERING_CONTROL_END_LOOP;
+		pthread_mutex_unlock(&data->mutex);
+		igt_assert_f(ret, "Exception arrived for wrong context.\n");
 	} else {
 		/*
 		 * Interrupting the other client should fail, as the engine is held by
@@ -3298,6 +3571,10 @@ static void test_interrupt_other(int fd, struct drm_xe_engine_class_instance *hw
 
 	/* Check if second workload was started and is running */
 	wait_for_workload_start(debugee_data);
+	if (intel_gen_per_context_eudebug(fd)) {
+		ret = wait_for_exception(debugee_data, 10 * STARTUP_TIMEOUT_MS);
+		igt_assert_f(!ret, "Timeout waiting for exception.\n");
+	}
 	set_steering_flag(debugee_data, STEERING_END_LOOP);
 	xe_eudebug_client_wait_done(debugee);
 
@@ -3535,6 +3812,10 @@ static void test_single_step(int fd, struct drm_xe_engine_class_instance *hwe, u
 	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
 					ufence_ack_trigger);
 
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+					sync_host_debug_trigger);
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+					sync_host_resume_single_step_trigger);
 
 	xe_eudebug_session_run(s);
 	online_session_check(s);
@@ -3635,10 +3916,17 @@ static void test_caching(int fd, struct drm_xe_engine_class_instance *hwe, uint6
 	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
 					ufence_ack_trigger);
 
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EU_ATTENTION,
-					eu_attention_debug_trigger);
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EU_ATTENTION,
-					eu_attention_resume_caching_trigger);
+	if (intel_gen_per_context_eudebug(fd)) {
+		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+						sync_host_debug_trigger);
+		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+						sync_host_resume_caching_trigger);
+	} else {
+		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EU_ATTENTION,
+						eu_attention_debug_trigger);
+		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EU_ATTENTION,
+						sync_host_resume_caching_trigger);
+	}
 
 	xe_eudebug_session_run(s);
 	online_session_check(s);
@@ -3759,6 +4047,11 @@ static void test_many_sessions_on_tiles(int fd, bool multi_tile)
 		xe_eudebug_debugger_add_trigger(s[i]->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
 						ufence_ack_trigger);
 
+		/* Per context debug */
+		xe_eudebug_debugger_add_trigger(s[i]->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+						sync_host_debug_trigger);
+		xe_eudebug_debugger_add_trigger(s[i]->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+						save_first_exception_trigger);
 
 		igt_assert_eq(xe_eudebug_debugger_attach(s[i]->debugger, s[i]->client), 0);
 
@@ -3778,17 +4071,26 @@ static void test_many_sessions_on_tiles(int fd, bool multi_tile)
 			should_break = 0;
 
 			if (!wait_for_exception(data[i], 1)) {
-				struct drm_xe_eudebug_event_eu_attention *eus;
-
 				attempt_mask |= BIT(i);
 				should_break = 1;
 
 				usleep(WORKLOAD_DELAY_US);
-				eus = (struct drm_xe_eudebug_event_eu_attention *)data[i]->exception_event;
-				eu_ctl_resume(s[i]->debugger->master_fd, s[i]->debugger->fd,
-					      eus->exec_queue_handle,
-					      eus->lrc_handle, eus->bitmask, eus->bitmask_size);
-				free(eus);
+				if (intel_gen_per_context_eudebug(fd)) {
+					struct drm_xe_eudebug_event_sync_host *seus;
+					seus = (struct drm_xe_eudebug_event_sync_host *)data[i]->exception_event;
+					eu_ctl_resume(s[i]->debugger->master_fd, s[i]->debugger->fd,
+						      seus->exec_queue_handle, seus->lrc_handle, NULL, 0);
+					free(seus);
+				}
+				else {
+					struct drm_xe_eudebug_event_eu_attention *eus;
+					eus = (struct drm_xe_eudebug_event_eu_attention *)data[i]->exception_event;
+					eu_ctl_resume(s[i]->debugger->master_fd, s[i]->debugger->fd,
+						      eus->exec_queue_handle,
+						      eus->lrc_handle, eus->bitmask, eus->bitmask_size);
+					free(eus);
+				}
+
 			}
 
 			if (should_break)
