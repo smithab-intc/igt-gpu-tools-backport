@@ -359,6 +359,13 @@ static int caching_get_instruction_count(struct online_debug_data *data)
 	return (2 * xe_min_page_size(data->drm_fd, memory)) / surface_dimensions(data->thread_count).x;
 }
 
+static bool intel_gen_per_context_eudebug(int fd)
+{
+	const uint32_t id = intel_get_drm_devid(fd);
+
+	return intel_gen(id) >= 35;
+}
+
 /**
  * emit_shader_pagefault_one_of_many:
  * @shader: shader to be modified
@@ -450,6 +457,15 @@ static struct gpgpu_shader *get_shader(struct online_debug_data *data)
 	static struct gpgpu_shader *shader;
 
 	shader = online_shader_create(data->drm_fd, data->flags);
+
+	if (intel_gen_per_context_eudebug(data->drm_fd)) {
+		if (data->flags & (SHADER_BREAKPOINT | TRIGGER_RESUME_SET_BP | SHADER_SINGLE_STEP |
+		    SHADER_N_NOOP_BREAKPOINT | TRIGGER_UFENCE_SET_BREAKPOINT | SHADER_CACHING_SRAM |
+		    SHADER_CACHING_VRAM))
+			shader->exception_config |= SHADER_EXCEPTION_BREAKPOINT;
+		if (data->flags & SHADER_LOOP)
+			shader->exception_config |= SHADER_EXCEPTION_FE_FEH;
+	}
 
 	if (!(data->flags & TRIGGER_RESUME_SINGLE_WALK))
 		gpgpu_shader__write_dword(shader, SHADER_CANARY, 0);
@@ -615,6 +631,8 @@ static const char *td_ctl_cmd_to_str(uint32_t cmd)
 		return "stopped";
 	case DRM_XE_EUDEBUG_EU_CONTROL_CMD_RESUME:
 		return "resume";
+	case DRM_XE_EUDEBUG_EU_CONTROL_CMD_UNLOCK:
+		return "unlock";
 	default:
 		return "unknown command";
 	}
@@ -661,6 +679,12 @@ static int __eu_ctl_from_event(int debugfd, struct drm_xe_eudebug_event *e, uint
 
 		return __eu_ctl(debugfd, at->exec_queue_handle, at->lrc_handle,
 				at->bitmask, &at->bitmask_size, cmd, seqno);
+	}
+	case DRM_XE_EUDEBUG_EVENT_SYNC_HOST: {
+		struct drm_xe_eudebug_event_sync_host *es = igt_container_of(e, es, base);
+
+		return __eu_ctl(debugfd, es->exec_queue_handle, es->lrc_handle,
+				NULL, 0, cmd, seqno);
 	}
 	}
 	igt_assert_f(0, "%s: unsupported event type: %d\n", __func__, e->type);
@@ -718,6 +742,13 @@ static inline uint64_t eu_ctl_interrupt_all(int debugfd,
 {
 	return eu_ctl(debugfd, exec_queue, lrc, NULL, 0,
 		      DRM_XE_EUDEBUG_EU_CONTROL_CMD_INTERRUPT_ALL);
+}
+
+static inline uint64_t eu_ctl_unlock(int debugfd,
+				     uint64_t exec_queue, uint64_t lrc)
+{
+	return eu_ctl(debugfd, exec_queue, lrc, NULL, 0,
+		      DRM_XE_EUDEBUG_EU_CONTROL_CMD_UNLOCK);
 }
 
 static struct online_debug_data *
@@ -809,6 +840,17 @@ static void eu_attention_debug_trigger(struct xe_eudebug_debugger *d,
 
 	for (uint32_t i = 0; i < att->bitmask_size / 4; i += 2)
 		igt_debug("bitmask[%d] = 0x%08x%08x\n", i / 2, ptr[i], ptr[i + 1]);
+}
+
+static void sync_host_debug_trigger(struct xe_eudebug_debugger *d,
+				    struct drm_xe_eudebug_event *e)
+{
+	struct drm_xe_eudebug_event_sync_host *s = (void *) e;
+
+	igt_debug("EVENT[%llu] sync-host; exec_queue[%llu], "
+		  "lrc[%llu]\n", s->base.seqno,
+		  s->exec_queue_handle, s->lrc_handle);
+
 }
 
 
@@ -1059,6 +1101,66 @@ static void eu_attention_resume_trigger(struct xe_eudebug_debugger *d,
 	igt_gettime(&data->resumed);
 
 	free(bitmask);
+}
+
+static void sync_host_resume_trigger(struct xe_eudebug_debugger *d,
+				     struct drm_xe_eudebug_event *e)
+{
+	struct drm_xe_eudebug_event_sync_host *es = (void *) e;
+	struct online_debug_data *data = d->data;
+
+	if (data->last_eu_control_seqno > es->base.seqno)
+		return;
+
+	pthread_mutex_lock(&data->mutex);
+	igt_gettime(&data->exception_arrived);
+	pthread_mutex_unlock(&data->mutex);
+
+	if (data->flags & TRIGGER_RESUME_SET_BP)
+		set_breakpoint_once(d, data);
+
+	/*
+	 * Make sure that all exceptions triggered by the same
+	 * breakpoint has been queued before calling eu control.
+	 */
+	sleep(1);
+
+	/* workload was stopped by interrupt all */
+	if (data->flags & SHADER_LOOP) {
+		int threads = data->thread_count;
+		struct dim_t w_dim = walker_dimensions(threads);
+		uint32_t *target;
+		int tc;
+
+		igt_assert(data->vm_fd != -1);
+		igt_assert(data->target_size != 0);
+		target = calloc(1, data->target_size);
+
+		/* accept some delay */
+		igt_for_milliseconds(STARTUP_TIMEOUT_MS) {
+			fsync(data->vm_fd);
+			vm_read_target(data, target, data->target_size, 0);
+
+			/* that would mean some dispatched threads were not stopped */
+			if (count_canaries_eq(target, w_dim, SHADER_CANARY) == 0)
+				break;
+		}
+
+		tc = count_canaries_neq(target, w_dim, 0);
+		igt_info("%d threads were interrupted.\n", tc);
+
+		igt_assert_f(count_canaries_eq(target, w_dim, SHADER_CANARY) == 0,
+			     "Some threads were not affected by interrupt request!\n");
+		free(target);
+
+		set_steering_flag(data, STEERING_END_LOOP);
+
+		eu_ctl_unlock(d->fd, es->exec_queue_handle, es->lrc_handle);
+	}
+
+	data->last_eu_control_seqno = eu_ctl_resume(d->master_fd, d->fd,
+						    es->exec_queue_handle, es->lrc_handle,
+						    NULL, 0);
 }
 
 static void eu_attention_resume_single_step_trigger(struct xe_eudebug_debugger *d,
@@ -1769,6 +1871,17 @@ static void online_session_check(struct xe_eudebug_session *s)
 					  XE_EUDEBUG_FILTER_EVENT_VM_BIND_OP_DEBUG_DATA |
 					  XE_EUDEBUG_FILTER_EVENT_VM_BIND_UFENCE);
 
+	if (intel_gen_per_context_eudebug(s->debugger->master_fd)) {
+		xe_eudebug_for_each_event(event, s->debugger->log)
+			if (event->type == DRM_XE_EUDEBUG_EVENT_SYNC_HOST) {
+				exception_raised = true;
+				break;
+			}
+
+		igt_assert(expect_exception == exception_raised);
+		return;
+	}
+
 	bitmask_size = query_attention_bitmask_size(s->debugger->master_fd, data->hwe.gt_id);
 	xe_eudebug_for_each_event(event, s->debugger->log) {
 		if (event->type == DRM_XE_EUDEBUG_EVENT_EU_ATTENTION) {
@@ -2073,8 +2186,12 @@ static void pagefault_trigger(struct xe_eudebug_debugger *d,
  * SUBTEST: breakpoint-not-in-debug-mode
  * Functionality: EU attention event
  * Description:
- *	Check whether KMD resets the GPU when it spots
+ *	On pre-Xe3p, check whether KMD resets the GPU when it spots
  *	an attention coming from workload not in debug mode.
+ *	On Xe3p+ (per-context debug), verify that a breakpoint fires
+ *	but the stopped thread cannot be serviced because GuC does not
+ *	notify the host. Confirm by reading AIP from target surface,
+ *	then reset GT to recover.
  *
  * SUBTEST: stopped-thread
  * Functionality: EU attention event
@@ -2105,9 +2222,64 @@ static void test_basic_online(int fd, struct drm_xe_engine_class_instance *hwe, 
 	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
 					ufence_ack_trigger);
 
+	/* Per context debug */
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+					sync_host_debug_trigger);
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+					sync_host_resume_trigger);
 
 	xe_eudebug_session_run(s);
 	online_session_check(s);
+
+	online_session_destroy(s);
+}
+
+static void test_breakpoint_not_debuggable_per_context_debug(int fd,
+						 struct drm_xe_engine_class_instance *hwe,
+						 uint64_t flags)
+{
+	struct xe_eudebug_session *s;
+	struct online_debug_data *data;
+	uint32_t aip = 0;
+
+	data = online_debug_data_create(fd, hwe, flags);
+	s = xe_eudebug_session_create(fd, run_online_client, NULL, data);
+	s->client->allow_dead_client = true;
+
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM,
+					vm_open_trigger);
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
+						online_debug_data_trigger);
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+					ufence_ack_trigger);
+
+	igt_assert_eq(xe_eudebug_debugger_attach(s->debugger, s->client), 0);
+	xe_eudebug_debugger_start_worker(s->debugger);
+	xe_eudebug_client_start(s->client);
+
+	igt_for_milliseconds(STARTUP_TIMEOUT_MS) {
+		pthread_mutex_lock(&data->mutex);
+		if (data->vm_fd >= 0 && data->target_offset) {
+			fsync(data->vm_fd);
+			aip = vm_read_target_u32(data, 0);
+		} else {
+			aip = 0;
+		}
+		pthread_mutex_unlock(&data->mutex);
+
+		if (aip && aip != SHADER_CANARY)
+			break;
+		usleep(10000);
+	}
+
+	igt_assert_f(aip && aip != SHADER_CANARY, "Breakpoint not hit: AIP=0x%08x\n", aip);
+	igt_info("Breakpoint hit confirmed, AIP=0x%08x. Resetting GT.\n", aip);
+
+	/* Reset GT to unblock stuck threads */
+	xe_force_gt_reset_async(fd, data->hwe.gt_id);
+
+	xe_eudebug_client_wait_done(s->client);
+	xe_eudebug_debugger_stop_worker(s->debugger);
 
 	online_session_destroy(s);
 }
@@ -2139,6 +2311,11 @@ static void test_set_breakpoint_online(int fd, struct drm_xe_engine_class_instan
 					ufence_ack_set_bp_trigger);
 	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EU_ATTENTION,
 					eu_attention_resume_trigger);
+	/* Per context debug */
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+					sync_host_debug_trigger);
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+					sync_host_resume_trigger);
 
 	xe_eudebug_session_run(s);
 	online_session_check(s);
@@ -2201,6 +2378,11 @@ static void test_set_breakpoint_online_sigint_debugger(int fd,
 						ufence_ack_set_bp_trigger);
 		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EU_ATTENTION,
 						eu_attention_resume_trigger);
+		/* Per context debug */
+		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+						sync_host_debug_trigger);
+		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+						sync_host_resume_trigger);
 		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
 						online_debug_data_trigger);
 
@@ -2383,6 +2565,11 @@ static void test_preemption(int fd, struct drm_xe_engine_class_instance *hwe)
 	online_add_attention_triggers(s, eu_attention_resume_trigger);
 	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
 					ufence_ack_trigger);
+	/* Per context debug */
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+					sync_host_debug_trigger);
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+					sync_host_resume_trigger);
 
 	xe_eudebug_session_start(s);
 	sleep(1); /* make sure s->client starts first */
@@ -2800,6 +2987,11 @@ static void test_interrupt_all(int fd, struct drm_xe_engine_class_instance *hwe,
 	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE,
 					exec_queue_trigger);
 	online_add_attention_triggers(s, eu_attention_resume_trigger);
+	/* Per context debug */
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+					sync_host_debug_trigger);
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+					sync_host_resume_trigger);
 	online_add_debug_data_triggers(s);
 	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
 					ufence_ack_trigger);
@@ -3153,6 +3345,11 @@ static void test_tdctl_parameters(int fd, struct drm_xe_engine_class_instance *h
 	online_add_debug_data_triggers(s);
 	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
 					ufence_ack_trigger);
+	/* Per context debug */
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+					sync_host_debug_trigger);
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+					sync_host_resume_trigger);
 
 	xe_eudebug_session_start(s);
 
@@ -3286,6 +3483,11 @@ static void test_interrupt_reconnect(int fd, struct drm_xe_engine_class_instance
 	online_add_debug_data_triggers(s);
 	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
 					ufence_ack_trigger);
+	/* Per context debug */
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+					sync_host_debug_trigger);
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+					eu_debugger_detach_trigger);
 
 	xe_eudebug_session_run(s);
 
@@ -3293,9 +3495,11 @@ static void test_interrupt_reconnect(int fd, struct drm_xe_engine_class_instance
 					  XE_EUDEBUG_FILTER_EVENT_VM_BIND_OP_DEBUG_DATA |
 					  XE_EUDEBUG_FILTER_EVENT_VM_BIND_UFENCE);
 
-	/* We expect workload reset, so no attention should be raised */
-	xe_eudebug_for_each_event(e, s->debugger->log)
+	/* We expect workload reset, so no attention/sync_host should be raised */
+	xe_eudebug_for_each_event(e, s->debugger->log) {
 		igt_assert(e->type != DRM_XE_EUDEBUG_EVENT_EU_ATTENTION);
+		igt_assert(e->type != DRM_XE_EUDEBUG_EVENT_SYNC_HOST);
+	}
 
 	online_session_destroy(s);
 }
@@ -3370,6 +3574,13 @@ static void test_debugger_reopen(int fd, struct drm_xe_engine_class_instance *hw
 					eu_debugger_ndetach_trigger);
 	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
 					ufence_ack_trigger);
+	/* Per context debug */
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+					sync_host_debug_trigger);
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+					sync_host_resume_trigger);
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+					eu_debugger_ndetach_trigger);
 
 
 	xe_eudebug_session_run(s);
@@ -3716,6 +3927,7 @@ int igt_main()
 	struct drm_xe_engine_class_instance *hwe;
 	bool was_enabled;
 	int fd;
+	int gen;
 
 	igt_fixture() {
 		fd = drm_open_driver(DRIVER_XE);
@@ -3723,6 +3935,7 @@ int igt_main()
 		intel_allocator_multiprocess_start();
 		igt_srandom();
 		was_enabled = xe_eudebug_enable(fd, true);
+		gen = intel_gen(intel_get_drm_devid(fd));
 	}
 
 	test_gt_render_or_compute("basic-breakpoint", fd, hwe)
@@ -3762,7 +3975,11 @@ int igt_main()
 							   SHADER_NOP | TRIGGER_UFENCE_SET_BREAKPOINT);
 
 	test_gt_render_or_compute("breakpoint-not-in-debug-mode", fd, hwe)
-		test_basic_online(fd, hwe, SHADER_BREAKPOINT | DISABLE_DEBUG_MODE);
+		if (gen < 35)
+			test_basic_online(fd, hwe, SHADER_BREAKPOINT | DISABLE_DEBUG_MODE);
+		else
+			test_breakpoint_not_debuggable_per_context_debug(fd, hwe,
+				SHADER_BREAKPOINT | DISABLE_DEBUG_MODE);
 
 	test_gt_render_or_compute("stopped-thread", fd, hwe)
 		test_basic_online(fd, hwe, SHADER_BREAKPOINT | TRIGGER_RESUME_DELAYED);
