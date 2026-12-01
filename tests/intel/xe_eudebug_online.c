@@ -62,6 +62,7 @@
 #define SHADER_PAGEFAULT_STORM		BIT(40)
 #define CPU_ADDR_MIRROR_VM		BIT(41)
 #define LOOP_END_STEERING		BIT(42)
+#define SHADER_BREAKPOINT_SYNC_BAR		BIT(48)
 
 #define SHADER_PAGEFAULT	(SHADER_PAGEFAULT_READ | SHADER_PAGEFAULT_WRITE |\
 				 SHADER_PAGEFAULT_ATOMIC_READ | SHADER_PAGEFAULT_ATOMIC_WRITE |\
@@ -168,6 +169,7 @@ struct online_debug_data {
 	struct dim_t w_dim;
 	uint32_t pagefault_address_step; /* 4GB at most. */
 	int thread_resumed;
+	bool single_thread_resumed;
 	struct single_step {
 		struct sip_arf_sso *arfs;
 		uint32_t current_thread;
@@ -657,6 +659,9 @@ static void vm_write_target_u32(struct online_debug_data *data, uint32_t value, 
 
 static int get_number_of_threads(struct online_debug_data *data)
 {
+	if (data->flags & SHADER_BREAKPOINT_SYNC_BAR)
+		return 4;
+
 	if (data->flags & SHADER_PAGEFAULT_ONE_OF_MANY)
 		return xe_query_eu_thread_count(data->drm_fd, 0);
 
@@ -951,6 +956,22 @@ WAIT_HOST:
 	)");
 }
 
+static void emit_sync_bar(struct gpgpu_shader *shdr, uint32_t threadgroup_size)
+{
+	igt_assert(threadgroup_size > 0);
+	igt_assert(threadgroup_size <= 64);
+
+	shdr->num_threads_in_tg = threadgroup_size;
+	shdr->number_of_barriers = 1;
+
+	emit_iga64_code(shdr, sync_bar, R"(
+#if GFX_VER >= 3500
+(W)	sendg.gtwy(1)	null	r0:1	null	0x4
+(W)	sync.bar	null
+#endif
+	)");
+}
+
 static void emit_e64b_single_step_one_sip(struct gpgpu_shader *shdr)
 {
 	igt_assert(shdr->gfx_ver >= 3500);
@@ -1145,7 +1166,7 @@ static struct gpgpu_shader *get_shader(struct online_debug_data *data)
 	if (intel_gen_per_context_eudebug(data->drm_fd)) {
 		if (data->flags & (SHADER_BREAKPOINT | TRIGGER_RESUME_SET_BP | SHADER_SINGLE_STEP |
 		    SHADER_N_NOOP_BREAKPOINT | TRIGGER_UFENCE_SET_BREAKPOINT | SHADER_CACHING_SRAM |
-		    SHADER_CACHING_VRAM))
+		    SHADER_CACHING_VRAM | SHADER_BREAKPOINT_SYNC_BAR))
 			shader->exception_config |= SHADER_EXCEPTION_BREAKPOINT;
 		if (data->flags & SHADER_LOOP)
 			shader->exception_config |= SHADER_EXCEPTION_FE_FEH;
@@ -1177,13 +1198,17 @@ static struct gpgpu_shader *get_shader(struct online_debug_data *data)
 							 data->pf_thread_number,
 							 pf_area_row(data->thread_count, true));
 		}
-	} else if (!(data->flags & TRIGGER_RESUME_SINGLE_WALK)) {
+	} else if (!(data->flags & (TRIGGER_RESUME_SINGLE_WALK | SHADER_BREAKPOINT_SYNC_BAR))) {
 		gpgpu_shader__write_dword(shader, SHADER_CANARY, 0);
 	}
 
 	if (data->flags & SHADER_BREAKPOINT) {
 		gpgpu_shader__nop(shader);
 		gpgpu_shader__breakpoint(shader);
+	} else if (data->flags & SHADER_BREAKPOINT_SYNC_BAR) {
+		gpgpu_shader__nop(shader);
+		gpgpu_shader__breakpoint(shader);
+		emit_sync_bar(shader, data->thread_count);
 	} else if (data->flags & SHADER_LOOP) {
 		gpgpu_shader__label(shader, 0);
 		gpgpu_shader__write_dword(shader, SHADER_CANARY, 0);
@@ -1286,8 +1311,9 @@ static struct gpgpu_shader *get_sip(struct online_debug_data *data)
 	sip = gpgpu_shader_create(data->drm_fd);
 
 	if (sip->gfx_ver >= 3500 &&
-	    (data->flags & (SHADER_PAGEFAULT | TRIGGER_RESUME_SINGLE_WALK))) {
-		if (data->flags & SHADER_PAGEFAULT)
+	    (data->flags & (SHADER_PAGEFAULT | TRIGGER_RESUME_SINGLE_WALK |
+			    SHADER_BREAKPOINT_SYNC_BAR))) {
+		if (data->flags & (SHADER_PAGEFAULT | SHADER_BREAKPOINT_SYNC_BAR))
 			emit_e64b_store_arf(sip);
 		else if (data->flags & TRIGGER_RESUME_SINGLE_WALK)
 			emit_e64b_single_step_one_sip(sip);
@@ -2381,6 +2407,48 @@ static int set_resume_on_halted_thread(struct online_debug_data *data, bool tole
 	return marked;
 }
 
+/*
+ * Mark just the first halted thread for resume, for the tests that need the
+ * rest of the group to stay halted.
+ */
+static bool set_resume_on_one_halted_thread(struct online_debug_data *data)
+{
+	uint32_t thread_resume_pos = offsetof(struct sip_arf_dump, rsvd1.thread_resume);
+	__off64_t offset = 0;
+	int x, y;
+
+	fsync(data->vm_fd);
+	for (y = 0; y < data->w_dim.y ; y++) {
+		for (x = 0; x < data->w_dim.x ; x++) {
+			struct sip_arf_dump arf_dump;
+
+			vm_read_target(data, &arf_dump, sizeof(arf_dump), offset);
+
+			if (arf_dump.rsvd0.thread_halted == 1 &&
+			    arf_dump.rsvd1.thread_resume != 1) {
+
+				print_sip_arf_dump(&arf_dump, x, y);
+
+				vm_write_target_u32(data, 1, offset + thread_resume_pos);
+
+				fsync(data->vm_fd);
+
+				arf_dump.rsvd1.thread_resume = vm_read_target_u32(data, offset + thread_resume_pos);
+
+				igt_debug("\t-------------------------------------------------\n");
+				igt_debug("\t\tarf_dump[%d][%d] Ater resume set => thread_halted: %d, thread_resume: %d\n",
+					  y, x, arf_dump.rsvd0.thread_halted, arf_dump.rsvd1.thread_resume);
+				igt_debug("\t-------------------------------------------------\n");
+				return true;
+			}
+			offset += sizeof(arf_dump);
+		}
+	}
+	igt_debug("=========================================================\n");
+
+	return false;
+}
+
 static void sync_host_e64_resume_trigger(struct xe_eudebug_debugger *d,
 					 struct drm_xe_eudebug_event *e)
 {
@@ -2415,6 +2483,67 @@ static void sync_host_e64_resume_trigger(struct xe_eudebug_debugger *d,
 	}
 
 	count++;
+}
+
+static int sync_bar_wait_threads_halted(struct online_debug_data *data)
+{
+	size_t arf_size = sizeof(struct sip_arf_dump);
+	size_t halted_off = offsetof(struct sip_arf_dump, rsvd0.thread_halted);
+	int stopped = 0;
+
+	igt_for_milliseconds(STARTUP_TIMEOUT_MS) {
+		stopped = 0;
+		fsync(data->vm_fd);
+		for (int i = 0; i < data->thread_count; i++) {
+			if (vm_read_target_u32(data, i * arf_size + halted_off) == 1)
+				stopped++;
+		}
+		if (stopped >= data->thread_count)
+			break;
+		usleep(10000);
+	}
+
+	return stopped;
+}
+
+static void sync_bar_set_resume_all(struct online_debug_data *data)
+{
+	size_t arf_size = sizeof(struct sip_arf_dump);
+	size_t resume_off = offsetof(struct sip_arf_dump, rsvd1.thread_resume);
+
+	for (int i = 0; i < data->thread_count; i++)
+		vm_write_target_u32(data, 1, i * arf_size + resume_off);
+	fsync(data->vm_fd);
+}
+
+static void sync_host_resume_trigger_sync_bar(struct xe_eudebug_debugger *d,
+						  struct drm_xe_eudebug_event *e)
+{
+	struct drm_xe_eudebug_event_sync_host *es = igt_container_of(e, es, base);
+	struct online_debug_data *data = d->data;
+
+	if (data->single_thread_resumed)
+		return;
+
+	pthread_mutex_lock(&data->mutex);
+	/*
+	 * exec_queue_trigger's lrc_handle[0] is invalid on the per-context
+	 * debug path; use the lrc_handle reported by this SYNC_HOST event.
+	 */
+	data->lrc_handle = es->lrc_handle;
+	/*
+	 * Resume exactly one of the halted threads. The resumed thread returns
+	 * to the workload and blocks on the sync.bar instruction, waiting for
+	 * the remaining halted threads.
+	 */
+	igt_debug("interrupt-sync-bar: resuming single thread\n");
+	if (set_resume_on_one_halted_thread(data))
+		data->single_thread_resumed = true;
+	pthread_mutex_unlock(&data->mutex);
+
+	data->last_eu_control_seqno = eu_ctl_resume(d->master_fd, d->fd,
+						    es->exec_queue_handle, es->lrc_handle,
+						    NULL, 0);
 }
 
 /*
@@ -4525,6 +4654,100 @@ static void test_basic_online_for_e64(int fd, struct drm_xe_engine_class_instanc
 	online_debug_data_destroy(data);
 }
 
+/**
+ * SUBTEST: interrupt-sync-bar
+ * Functionality: EU Control
+ * Description:
+ *	Dispatch a thread group of EU threads with a breakpoint set on the
+ *	first instruction. All threads hit the breakpoint. Resume a single
+ *	thread so it blocks on the sync.bar instruction waiting for the rest
+ *	of the group, then issue INTERRUPT_ALL and verify that the thread
+ *	blocked on sync.bar is interruptible, i.e. all threads of the group
+ *	get stopped.
+ */
+static void test_interrupt_sync_bar(int fd, struct drm_xe_engine_class_instance *hwe,
+				    uint64_t flags)
+{
+	struct xe_eudebug_session *s;
+	struct online_debug_data *data;
+	bool resumed = false;
+	int stopped;
+
+	igt_require_f(intel_gen_per_context_eudebug(fd),
+		      "interrupt-sync-bar requires Xe3p or higher.\n");
+
+	data = online_debug_data_create(fd, hwe, flags);
+
+	s = calloc(1, sizeof(*s));
+	igt_assert(s);
+
+	s->client = xe_eudebug_client_create_timeout(fd, run_online_client_for_e64, data,
+						     60 * 5);
+	s->debugger = xe_eudebug_debugger_create(fd, data);
+
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+					sync_host_debug_trigger);
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+					sync_host_resume_trigger_sync_bar);
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE,
+					exec_queue_trigger);
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM,
+					vm_open_trigger);
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
+					online_debug_data_trigger);
+	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+					ufence_ack_trigger);
+
+	igt_assert_eq(xe_eudebug_debugger_attach(s->debugger, s->client), 0);
+	xe_eudebug_debugger_start_worker(s->debugger);
+	xe_eudebug_client_start(s->client);
+
+	wait_for_workload_start(data);
+
+	/*
+	 * Wait until the sync-host trigger has resumed a single thread so it
+	 * returns to the workload and blocks on the sync.bar instruction.
+	 */
+	igt_for_milliseconds(STARTUP_TIMEOUT_MS) {
+		pthread_mutex_lock(&data->mutex);
+		resumed = data->single_thread_resumed;
+		pthread_mutex_unlock(&data->mutex);
+		if (resumed)
+			break;
+		usleep(1000);
+	}
+	igt_assert_f(resumed, "Timeout waiting for a thread to reach sync.bar.\n");
+
+	/* Give the resumed thread time to reach and block on sync.bar. */
+	usleep(WORKLOAD_DELAY_US);
+
+	pthread_mutex_lock(&data->mutex);
+	eu_ctl_interrupt_all(s->debugger->fd, data->exec_queue_handle, data->lrc_handle);
+	pthread_mutex_unlock(&data->mutex);
+
+	stopped = sync_bar_wait_threads_halted(data);
+	igt_debug("interrupt-sync-bar: stopped=%d, expected=%d\n", stopped, data->thread_count);
+	igt_assert_eq(stopped, data->thread_count);
+
+	/*
+	 * Set resume on all threads and issue a single resume so they all pass
+	 * the sync.bar together and run to completion.
+	 */
+	sync_bar_set_resume_all(data);
+	eu_ctl_resume(s->debugger->master_fd, s->debugger->fd, data->exec_queue_handle, data->lrc_handle, NULL, 0);
+
+	xe_eudebug_client_wait_done(s->client);
+	xe_eudebug_debugger_stop_worker(s->debugger);
+
+	xe_eudebug_event_log_print(s->debugger->log, true);
+	xe_eudebug_event_log_print(s->client->log, true);
+
+	online_session_check(s);
+
+	xe_eudebug_session_destroy(s);
+	online_debug_data_destroy(data);
+}
+
 /*
  * A job of another client, run on its own drm fd next to a workload the
  * debugger holds on a breakpoint.
@@ -6357,6 +6580,9 @@ int igt_main()
 
 	test_gt_render_or_compute("pagefault-atomic-write", fd, hwe)
 		test_basic_online_for_e64(fd, hwe, SHADER_PAGEFAULT_ATOMIC_WRITE);
+
+	test_gt_render_or_compute("interrupt-sync-bar", fd, hwe)
+		test_interrupt_sync_bar(fd, hwe, SHADER_BREAKPOINT_SYNC_BAR);
 
 	test_gt_render_or_compute("pagefault-read-stress", fd, hwe)
 		if (gen < 35)
