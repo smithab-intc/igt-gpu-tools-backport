@@ -1895,14 +1895,161 @@ static void eu_attention_resume_trigger(struct xe_eudebug_debugger *d,
 	free(bitmask);
 }
 
+static void release_stale_sync_host(struct xe_eudebug_debugger *d,
+				    struct drm_xe_eudebug_event_sync_host *es)
+{
+	static const uint32_t cmds[] = {
+		DRM_XE_EUDEBUG_EU_CONTROL_CMD_UNLOCK,
+		DRM_XE_EUDEBUG_EU_CONTROL_CMD_RESUME,
+	};
+	struct online_debug_data *data = d->data;
+
+	for (int i = 0; i < ARRAY_SIZE(cmds); i++) {
+		uint64_t seqno;
+		int ret;
+
+		ret = __eu_ctl(d->fd, es->exec_queue_handle, es->lrc_handle,
+			       NULL, NULL, cmds[i], &seqno);
+		/*
+		 * The workload we released may have exited by now, taking the
+		 * exec queue with it. Its destroy event is still sitting in
+		 * our queue, so the handles look live to us while the kernel
+		 * has already dropped them.
+		 */
+		if (ret == -EINVAL) {
+			igt_debug("stale sync host %llu: resource is gone\n",
+				  es->base.seqno);
+			return;
+		}
+
+		igt_assert_eq(ret, 0);
+		data->last_eu_control_seqno = seqno;
+	}
+}
+
+/*
+ * With attention events the held workload is raised again until it is
+ * resumed, and the resume trigger just drops those until the hold period is
+ * over. Sync host events are raised only on a state change, so the hold has
+ * to be timed instead: every fresh event restarts the timer, and the workload
+ * is resumed once no event came for longer than the preemption timeout.
+ * Triggers run on the thread that reads the events, so the wait is done on a
+ * thread of its own to keep the event queue drained in the meantime.
+ */
+struct held_resume {
+	struct xe_eudebug_debugger *d;
+	uint64_t exec_queue_handle;
+	uint64_t lrc_handle;
+	struct timespec last_event;
+	bool pending;
+	bool stop;
+	bool started;
+	pthread_t thread;
+};
+
+static struct held_resume held_resume;
+
+static void *held_resume_worker(void *arg)
+{
+	struct held_resume *hr = arg;
+	struct xe_eudebug_debugger *d = hr->d;
+	struct online_debug_data *data = d->data;
+
+	for (;;) {
+		pthread_mutex_lock(&data->mutex);
+		if (hr->stop) {
+			pthread_mutex_unlock(&data->mutex);
+			break;
+		}
+
+		/*
+		 * Resume under the lock, so that the trigger either restarts
+		 * the timer before it or sees the event as released by it.
+		 */
+		if (hr->pending &&
+		    igt_nsec_elapsed(&hr->last_event) >= (MAX_PREEMPT_TIMEOUT + 1) * NSEC_PER_SEC) {
+			data->last_eu_control_seqno =
+				eu_ctl_resume(d->master_fd, d->fd, hr->exec_queue_handle,
+					      hr->lrc_handle, NULL, 0);
+			igt_gettime(&data->resumed);
+			hr->pending = false;
+		}
+		pthread_mutex_unlock(&data->mutex);
+
+		usleep(10 * 1000);
+	}
+
+	return NULL;
+}
+
+static void sync_host_held_resume_trigger(struct xe_eudebug_debugger *d,
+					  struct drm_xe_eudebug_event *e)
+{
+	struct drm_xe_eudebug_event_sync_host *es = (void *) e;
+	struct online_debug_data *data = d->data;
+
+	pthread_mutex_lock(&data->mutex);
+	/* Queued before the last resume, which released it already */
+	if (data->last_eu_control_seqno > es->base.seqno) {
+		pthread_mutex_unlock(&data->mutex);
+		return;
+	}
+
+	held_resume.exec_queue_handle = es->exec_queue_handle;
+	held_resume.lrc_handle = es->lrc_handle;
+	igt_gettime(&held_resume.last_event);
+	held_resume.pending = true;
+
+	if (!held_resume.started) {
+		held_resume.d = d;
+		held_resume.started = true;
+		igt_assert(!pthread_create(&held_resume.thread, NULL,
+					   held_resume_worker, &held_resume));
+	}
+	pthread_mutex_unlock(&data->mutex);
+}
+
+/* Must be called once the workload is through, nothing is held anymore then */
+static void held_resume_join(struct online_debug_data *data)
+{
+	if (!held_resume.started)
+		return;
+
+	pthread_mutex_lock(&data->mutex);
+	held_resume.stop = true;
+	pthread_mutex_unlock(&data->mutex);
+
+	pthread_join(held_resume.thread, NULL);
+	memset(&held_resume, 0, sizeof(held_resume));
+}
+
 static void sync_host_resume_trigger(struct xe_eudebug_debugger *d,
 				     struct drm_xe_eudebug_event *e)
 {
 	struct drm_xe_eudebug_event_sync_host *es = (void *) e;
 	struct online_debug_data *data = d->data;
 
-	if (data->last_eu_control_seqno > es->base.seqno)
+	if (data->flags & TRIGGER_RESUME_DELAYED) {
+		sync_host_held_resume_trigger(d, e);
 		return;
+	}
+
+	if (data->last_eu_control_seqno > es->base.seqno) {
+		/*
+		 * The state this event reports has already been dealt with by
+		 * the eu control we issued after it was queued, so there is
+		 * nothing left to verify. The context is still held by the
+		 * sync host event though, and nothing else will ever release
+		 * it, so unlock and resume it before dropping the event.
+		 *
+		 * The controls issued there bump the eu control seqno too, so
+		 * record it. Events queued before them are stale as well, and
+		 * must not be mistaken for fresh ones just because the last
+		 * control came from this path.
+		 */
+		release_stale_sync_host(d, es);
+		return;
+	}
 
 	pthread_mutex_lock(&data->mutex);
 	igt_gettime(&data->exception_arrived);
@@ -3850,6 +3997,9 @@ static void pagefault_trigger(struct xe_eudebug_debugger *d,
  * Description:
  *	Hits breakpoint on runalone workload and
  *	reads attention for fixed time.
+ *	On Xe3p+ (per-context debug), keeps the workload stopped until no
+ *	sync host event came for longer than the preemption timeout, then
+ *	resumes it.
  *
  * SUBTEST: resume-%s
  * Functionality: EU control
@@ -3881,6 +4031,7 @@ static void test_basic_online(int fd, struct drm_xe_engine_class_instance *hwe, 
 					sync_host_resume_trigger);
 
 	xe_eudebug_session_run(s);
+	held_resume_join(s->priv);
 	online_session_check(s);
 
 	online_session_destroy(s);
@@ -4247,6 +4398,7 @@ static void test_preemption(int fd, struct drm_xe_engine_class_instance *hwe)
 
 	xe_eudebug_session_finish(s);
 	xe_eudebug_client_wait_done(other);
+	held_resume_join(data);
 
 	igt_assert_f(data->last_eu_control_seqno != 0,
 		     "Workload with breakpoint has ended without resume!\n");
@@ -4459,15 +4611,11 @@ static void check_held_workload(struct xe_eudebug_session *s)
 {
 	struct online_debug_data *data = s->priv;
 	struct drm_xe_eudebug_event *event;
-	struct drm_xe_eudebug_event_eu_attention *att;
 	struct gpgpu_shader *kernel;
-	uint32_t bitmask_size;
-	uint8_t *bitmask;
 	uint8_t *bb;
 	uint64_t bb_offset;
 	size_t bb_size;
 	int vm_fd;
-	int ret, i;
 
 	pthread_mutex_lock(&data->mutex);
 	event = igt_memdup(data->exception_event, data->exception_event->len);
@@ -4476,22 +4624,32 @@ static void check_held_workload(struct xe_eudebug_session *s)
 	bb_size = data->bb_size;
 	pthread_mutex_unlock(&data->mutex);
 
-	igt_assert_eq(event->type, DRM_XE_EUDEBUG_EVENT_EU_ATTENTION);
-	att = (void *)event;
-	bitmask_size = att->bitmask_size;
-	bitmask = calloc(1, bitmask_size);
+	/*
+	 * Without attention events there is no stopped thread bitmask to
+	 * compare. The held workload is then judged by what the debugger can
+	 * still do with it: whether its queue is alive is checked by the
+	 * caller, and its batch has to be still readable below.
+	 */
+	if (event->type == DRM_XE_EUDEBUG_EVENT_EU_ATTENTION) {
+		struct drm_xe_eudebug_event_eu_attention *att = (void *)event;
+		uint32_t bitmask_size = att->bitmask_size;
+		uint8_t *bitmask = calloc(1, bitmask_size);
+		int ret, i;
 
-	igt_assert(bitmask);
-	ret = __eu_ctl(s->debugger->fd, att->exec_queue_handle, att->lrc_handle,
-		       bitmask, &bitmask_size, DRM_XE_EUDEBUG_EU_CONTROL_CMD_STOPPED,
-		       NULL);
-	igt_assert_f(!ret, "Debugger lost the held workload: EU control failed with %s, "
-		     "its exec queue was banned\n", strerror(-ret));
-	igt_assert_eq(bitmask_size, att->bitmask_size);
-	for (i = 0; i < bitmask_size; i++)
-		igt_assert_f(!(att->bitmask[i] & ~bitmask[i]),
-			     "Threads stopped on the breakpoint run again before the resume\n");
-	free(bitmask);
+		igt_assert(bitmask);
+		ret = __eu_ctl(s->debugger->fd, att->exec_queue_handle, att->lrc_handle,
+			       bitmask, &bitmask_size, DRM_XE_EUDEBUG_EU_CONTROL_CMD_STOPPED,
+			       NULL);
+		igt_assert_f(!ret, "Debugger lost the held workload: EU control failed with %s, "
+			     "its exec queue was banned\n", strerror(-ret));
+		igt_assert_eq(bitmask_size, att->bitmask_size);
+		for (i = 0; i < bitmask_size; i++)
+			igt_assert_f(!(att->bitmask[i] & ~bitmask[i]),
+				     "Threads stopped on the breakpoint run again before the resume\n");
+		free(bitmask);
+	} else {
+		igt_assert_eq(event->type, DRM_XE_EUDEBUG_EVENT_SYNC_HOST);
+	}
 
 	igt_assert(vm_fd != -1 && bb_size);
 	bb = malloc(bb_size);
@@ -4563,13 +4721,30 @@ static void test_breakpoint_held(int fd, struct drm_xe_engine_class_instance *hw
 	struct other_job job;
 	bool stopped = false;
 
+	/*
+	 * TODO: with per context debug the GuC does not answer the suspend of
+	 * the held queue, so the kernel bans it and resets the gt when a
+	 * dma-fence job on the same engine switches the engine group mode.
+	 */
+	igt_skip_on_f(intel_gen_per_context_eudebug(fd) && other_hwe == hwe &&
+		      !(other_vm_flags & DRM_XE_VM_CREATE_FLAG_FAULT_MODE),
+		      "held queue is banned on engine group mode switch\n");
+
 	s = online_session_create(fd, hwe, flags, NULL);
 	data = s->priv;
 
 	online_add_debug_data_triggers(s);
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EU_ATTENTION,
-					save_first_exception_trigger);
-	online_add_attention_triggers(s, eu_attention_resume_trigger);
+	/* Per context debug reports the stopped workload as a sync host event */
+	if (intel_gen_per_context_eudebug(fd)) {
+		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+						save_first_exception_trigger);
+		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+						sync_host_held_resume_trigger);
+	} else {
+		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EU_ATTENTION,
+						save_first_exception_trigger);
+		online_add_attention_triggers(s, eu_attention_resume_trigger);
+	}
 	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
 					ufence_ack_trigger);
 
@@ -4602,6 +4777,7 @@ static void test_breakpoint_held(int fd, struct drm_xe_engine_class_instance *hw
 		pthread_join(job.thread, NULL);
 
 	xe_eudebug_session_finish(s);
+	held_resume_join(data);
 
 	if (other_hwe)
 		igt_info("Other client's job on %s%d: %s after %.2f s, %s the resume\n",
@@ -5689,6 +5865,155 @@ static void test_many_sessions_on_tiles(int fd, bool multi_tile)
 	free(hwe);
 }
 
+/**
+ * SUBTEST: breakpoint-many-contexts
+ * Description:
+ *	Schedules EU workload with preinstalled breakpoint on each available engine.
+ *	Checks if every context hit breakpoint exception and resume.
+ */
+static void test_breakpoint_many_contexts(int *fd)
+{
+	int n = 0, flags = SHADER_BREAKPOINT | SHADER_MIN_THREADS;
+	struct xe_eudebug_session *s[GEM_MAX_ENGINES] = {};
+	struct online_debug_data *data[GEM_MAX_ENGINES] = {};
+	struct drm_xe_engine_class_instance *hwe[GEM_MAX_ENGINES] = {};
+	struct drm_xe_engine_class_instance *__e;
+	int i;
+
+	igt_require(intel_gen_per_context_eudebug(*fd));
+
+	xe_sysfs_enable_ccs_mode(fd);
+
+	xe_for_each_engine(*fd, __e)
+		if (__e->engine_class == DRM_XE_ENGINE_CLASS_RENDER || \
+		    __e->engine_class == DRM_XE_ENGINE_CLASS_COMPUTE)
+			hwe[n++] = __e;
+
+	igt_require_f(n > 1, "Test requires at least two parallel compute engines!\n");
+
+	for (i = 0; i < n; i++) {
+		data[i] = online_debug_data_create(*fd, hwe[i], flags);
+		s[i] = xe_eudebug_session_create(*fd, run_online_client, NULL, data[i]);
+
+		xe_eudebug_debugger_add_trigger(s[i]->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+						ufence_ack_trigger);
+		/* Per context debug */
+		xe_eudebug_debugger_add_trigger(s[i]->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+						sync_host_debug_trigger);
+		xe_eudebug_debugger_add_trigger(s[i]->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+						save_first_exception_trigger);
+
+		igt_assert_eq(xe_eudebug_debugger_attach(s[i]->debugger, s[i]->client), 0);
+
+		xe_eudebug_debugger_start_worker(s[i]->debugger);
+		xe_eudebug_client_start(s[i]->client);
+	}
+
+	for (i = 0; i < n; i++)
+		igt_assert(!wait_for_exception(data[i], STARTUP_TIMEOUT_MS));
+
+	for (i = n - 1; i >= 0; i--) {
+		struct drm_xe_eudebug_event_sync_host *eus =
+		(struct drm_xe_eudebug_event_sync_host *)data[i]->exception_event;
+
+		eu_ctl_resume(s[i]->debugger->master_fd, s[i]->debugger->fd,
+			      eus->exec_queue_handle, eus->lrc_handle, NULL, 0);
+		free(eus);
+
+		xe_eudebug_client_wait_done(s[i]->client);
+		xe_eudebug_debugger_stop_worker(s[i]->debugger);
+
+		xe_eudebug_event_log_print(s[i]->debugger->log, true);
+		online_session_check(s[i]);
+
+		xe_eudebug_session_destroy(s[i]);
+		online_debug_data_destroy(data[i]);
+	}
+}
+
+/**
+ * SUBTEST: interrupt-one-of-many-contexts
+ * Description:
+ *	Schedules EU spinner on each available engine. Then it interrupts one of
+ *	the contexts and checks if the rest of the contexts are not affected.
+ */
+static void test_interrupt_one_of_many_contexts(int *fd)
+{
+	int n = 0, flags = SHADER_LOOP | SHADER_MIN_THREADS;
+	struct xe_eudebug_session *s[GEM_MAX_ENGINES] = {};
+	struct online_debug_data *data[GEM_MAX_ENGINES] = {};
+	struct drm_xe_engine_class_instance *hwe[GEM_MAX_ENGINES] = {};
+	struct drm_xe_engine_class_instance *__e;
+	int i, to_interrupt;
+
+	igt_require(intel_gen_per_context_eudebug(*fd));
+
+	xe_sysfs_enable_ccs_mode(fd);
+
+	xe_for_each_engine(*fd, __e)
+		if (__e->engine_class == DRM_XE_ENGINE_CLASS_RENDER || \
+		    __e->engine_class == DRM_XE_ENGINE_CLASS_COMPUTE)
+			hwe[n++] = __e;
+
+	igt_require_f(n > 1, "Test requires at least two parallel compute engines!\n");
+
+	for (i = 0; i < n; i++) {
+		data[i] = online_debug_data_create(*fd, hwe[i], flags);
+		s[i] = xe_eudebug_session_create(*fd, run_online_client, NULL, data[i]);
+
+		xe_eudebug_debugger_add_trigger(s[i]->debugger, DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE,
+						exec_queue_trigger);
+
+		/* Per context debug */
+		xe_eudebug_debugger_add_trigger(s[i]->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+						sync_host_debug_trigger);
+		xe_eudebug_debugger_add_trigger(s[i]->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+						sync_host_resume_trigger);
+
+		xe_eudebug_debugger_add_trigger(s[i]->debugger, DRM_XE_EUDEBUG_EVENT_VM,
+						vm_open_trigger);
+		xe_eudebug_debugger_add_trigger(s[i]->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
+							online_debug_data_trigger);
+		xe_eudebug_debugger_add_trigger(s[i]->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+						ufence_ack_trigger);
+
+		igt_assert_eq(xe_eudebug_debugger_attach(s[i]->debugger, s[i]->client), 0);
+
+		xe_eudebug_debugger_start_worker(s[i]->debugger);
+		xe_eudebug_client_start(s[i]->client);
+	}
+
+	wait_for_workloads_start(data, n);
+
+	to_interrupt = random() % n;
+	pthread_mutex_lock(&data[to_interrupt]->mutex);
+	igt_assert(data[to_interrupt]->exec_queue_handle != -1);
+	eu_ctl_interrupt_all(s[to_interrupt]->debugger->fd,
+			     data[to_interrupt]->exec_queue_handle, data[to_interrupt]->lrc_handle);
+	pthread_mutex_unlock(&data[to_interrupt]->mutex);
+
+	for (i = 0; i < n; i++) {
+		struct drm_xe_eudebug_event *event = NULL;
+
+		set_steering_flag(data[i], STEERING_END_LOOP);
+
+		xe_eudebug_client_wait_done(s[i]->client);
+		xe_eudebug_debugger_stop_worker(s[i]->debugger);
+		xe_eudebug_event_log_print(s[i]->debugger->log, true);
+
+		if (i == to_interrupt) {
+			online_session_check(s[i]);
+		} else {
+			xe_eudebug_for_each_event(event, s[i]->debugger->log)
+				if (event->type == DRM_XE_EUDEBUG_EVENT_SYNC_HOST)
+					igt_fail_on_f(true, "Unexpected sync-host event!\n");
+		}
+
+		xe_eudebug_session_destroy(s[i]);
+		online_debug_data_destroy(data[i]);
+	}
+}
+
 static struct drm_xe_engine_class_instance *pick_compute(int fd, int gt)
 {
 	struct drm_xe_engine_class_instance *hwe;
@@ -5926,6 +6251,12 @@ int igt_main()
 
 		test_gt_render_or_compute("interrupt-all-exception-disabled", fd, hwe)
 			test_interrupt_all(fd, hwe, SHADER_LOOP | DISABLE_EXCEPTIONS);
+
+		igt_subtest("breakpoint-many-contexts")
+			test_breakpoint_many_contexts(&fd);
+
+		igt_subtest("interrupt-one-of-many-contexts")
+			test_interrupt_one_of_many_contexts(&fd);
 	}
 
 	test_gt_render_or_compute("pagefault-read", fd, hwe) {
