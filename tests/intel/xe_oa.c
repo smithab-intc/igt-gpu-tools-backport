@@ -4262,7 +4262,7 @@ static void test_eudebug_exclusive(void)
 	};
 	bool enable = true, disable = false, was_enabled;
 
-	/* Requires the eudebug toggle, i.e. CONFIG_DRM_XE_EUDEBUG */
+	/* Requires the eudebug toggle, i.e. CONFIG_PRELIM_DRM_XE_EUDEBUG */
 	igt_require(__xe_eudebug_enable_getset(drm_fd, &was_enabled, NULL) == 0);
 
 	/* eudebug enabled: stream open is refused */

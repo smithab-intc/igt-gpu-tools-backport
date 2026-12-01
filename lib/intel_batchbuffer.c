@@ -48,6 +48,7 @@
 #include "media_spin.h"
 #include "sw_sync.h"
 #include "veboxcopy.h"
+#include "xe_drm_prelim.h"
 #include "xe/xe_ioctl.h"
 #include "xe/xe_query.h"
 
@@ -1342,8 +1343,8 @@ static void __intel_bb_remove_intel_bufs(struct intel_bb *ibb)
  */
 static void xe_remove_debug_data(struct intel_bb *ibb)
 {
-	struct drm_xe_vm_bind_op_ext_debug_data op_ext = {
-		.base.name = XE_VM_BIND_OP_EXTENSIONS_DEBUG_DATA,
+	struct prelim_drm_xe_vm_bind_op_ext_debug_data op_ext = {
+		.base.name = PRELIM_DRM_XE_VM_BIND_OP_EXTENSION_DEBUG_DATA,
 		.addr = 0,
 		.range = 1,
 	};
@@ -1352,7 +1353,7 @@ static void xe_remove_debug_data(struct intel_bb *ibb)
 		return;
 
 	igt_assert_eq(___xe_vm_bind(ibb->fd, ibb->vm_id, 0, 0, 0, 0, 0,
-				    DRM_XE_VM_BIND_OP_REMOVE_DEBUG_DATA, 0, NULL, 0, 0,
+				    PRELIM_DRM_XE_VM_BIND_OP_REMOVE_DEBUG_DATA, 0, NULL, 0, 0,
 				    intel_get_pat_idx_wb(ibb->fd), 0,
 				    to_user_pointer(&op_ext)), 0);
 	ibb->xe_debug_data_bound = false;
@@ -1441,20 +1442,20 @@ static struct drm_xe_vm_bind_op *__xe_alloc_bind_ops(struct intel_bb *ibb,
 	igt_assert(bind_ops);
 
 	if (dummy_debug_data) {
-		struct drm_xe_vm_bind_op_ext_debug_data *op_ext;
+		struct prelim_drm_xe_vm_bind_op_ext_debug_data *op_ext;
 
 		bind_op = &bind_ops[0];
 
 		op_ext = calloc(1, sizeof(*op_ext));
-		op_ext->base.name = XE_VM_BIND_OP_EXTENSIONS_DEBUG_DATA;
-		op_ext->flags = DRM_XE_VM_BIND_DEBUG_DATA_FLAG_PSEUDO;
-		op_ext->pseudopath = DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_SIP_AREA;
+		op_ext->base.name = PRELIM_DRM_XE_VM_BIND_OP_EXTENSION_DEBUG_DATA;
+		op_ext->flags = PRELIM_DRM_XE_VM_BIND_DEBUG_DATA_FLAG_PSEUDO;
+		op_ext->pseudopath = PRELIM_DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_SIP_AREA;
 		op_ext->addr = 0;
 		op_ext->range = 1;
 
 		bind_op->op = (op == DRM_XE_VM_BIND_OP_MAP ?
-			DRM_XE_VM_BIND_OP_ADD_DEBUG_DATA :
-			DRM_XE_VM_BIND_OP_REMOVE_DEBUG_DATA);
+			PRELIM_DRM_XE_VM_BIND_OP_ADD_DEBUG_DATA :
+			PRELIM_DRM_XE_VM_BIND_OP_REMOVE_DEBUG_DATA);
 		bind_op->extensions = to_user_pointer(op_ext);
 		bind_op->pat_index = intel_get_pat_idx_wb(ibb->fd);
 

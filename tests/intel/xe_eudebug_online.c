@@ -161,7 +161,7 @@ struct online_debug_data {
 	struct timespec resumed;
 	uint64_t last_eu_control_seqno;
 	bool exec_queue_banned;
-	struct drm_xe_eudebug_event *exception_event;
+	struct prelim_drm_xe_eudebug_event *exception_event;
 	uint32_t pf_thread_number;
 	uint32_t threads_in_sip;
 	int num_threads_per_eu;
@@ -1405,13 +1405,13 @@ static int count_canaries_neq_for_e64(uint32_t *ptr, struct dim_t w_dim, uint32_
 static const char *td_ctl_cmd_to_str(uint32_t cmd)
 {
 	switch (cmd) {
-	case DRM_XE_EUDEBUG_EU_CONTROL_CMD_INTERRUPT_ALL:
+	case PRELIM_DRM_XE_EUDEBUG_EU_CONTROL_CMD_INTERRUPT_ALL:
 		return "interrupt all";
-	case DRM_XE_EUDEBUG_EU_CONTROL_CMD_STOPPED:
+	case PRELIM_DRM_XE_EUDEBUG_EU_CONTROL_CMD_STOPPED:
 		return "stopped";
-	case DRM_XE_EUDEBUG_EU_CONTROL_CMD_RESUME:
+	case PRELIM_DRM_XE_EUDEBUG_EU_CONTROL_CMD_RESUME:
 		return "resume";
-	case DRM_XE_EUDEBUG_EU_CONTROL_CMD_UNLOCK:
+	case PRELIM_DRM_XE_EUDEBUG_EU_CONTROL_CMD_UNLOCK:
 		return "unlock";
 	default:
 		return "unknown command";
@@ -1423,7 +1423,7 @@ static int __eu_ctl(int debugfd,
 		    uint8_t *bitmask, uint32_t *bitmask_size,
 		    uint32_t cmd, uint64_t *seqno)
 {
-	struct drm_xe_eudebug_eu_control control = {
+	struct prelim_drm_xe_eudebug_eu_control control = {
 		.exec_queue_handle = exec_queue,
 		.lrc_handle = lrc,
 		.cmd = cmd,
@@ -1434,7 +1434,7 @@ static int __eu_ctl(int debugfd,
 	if (bitmask_size)
 		control.bitmask_size = *bitmask_size;
 
-	ret = igt_ioctl(debugfd, DRM_XE_EUDEBUG_IOCTL_EU_CONTROL, &control);
+	ret = igt_ioctl(debugfd, PRELIM_DRM_XE_EUDEBUG_IOCTL_EU_CONTROL, &control);
 
 	if (ret < 0)
 		return -errno;
@@ -1450,18 +1450,18 @@ static int __eu_ctl(int debugfd,
 	return 0;
 }
 
-static int __eu_ctl_from_event(int debugfd, struct drm_xe_eudebug_event *e, uint32_t cmd,
+static int __eu_ctl_from_event(int debugfd, struct prelim_drm_xe_eudebug_event *e, uint32_t cmd,
 			       uint64_t *seqno)
 {
 	switch (e->type) {
-	case DRM_XE_EUDEBUG_EVENT_EU_ATTENTION: {
-		struct drm_xe_eudebug_event_eu_attention *at = igt_container_of(e, at, base);
+	case PRELIM_DRM_XE_EUDEBUG_EVENT_EU_ATTENTION: {
+		struct prelim_drm_xe_eudebug_event_eu_attention *at = igt_container_of(e, at, base);
 
 		return __eu_ctl(debugfd, at->exec_queue_handle, at->lrc_handle,
 				at->bitmask, &at->bitmask_size, cmd, seqno);
 	}
-	case DRM_XE_EUDEBUG_EVENT_SYNC_HOST: {
-		struct drm_xe_eudebug_event_sync_host *es = igt_container_of(e, es, base);
+	case PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST: {
+		struct prelim_drm_xe_eudebug_event_sync_host *es = igt_container_of(e, es, base);
 
 		return __eu_ctl(debugfd, es->exec_queue_handle, es->lrc_handle,
 				NULL, 0, cmd, seqno);
@@ -1506,7 +1506,7 @@ static uint64_t eu_ctl_resume(int fd, int debugfd,
 	}
 
 	return eu_ctl(debugfd, exec_queue, lrc, bitmask, &bitmask_size,
-		      DRM_XE_EUDEBUG_EU_CONTROL_CMD_RESUME);
+		      PRELIM_DRM_XE_EUDEBUG_EU_CONTROL_CMD_RESUME);
 }
 
 static inline uint64_t eu_ctl_stopped(int debugfd,
@@ -1514,21 +1514,21 @@ static inline uint64_t eu_ctl_stopped(int debugfd,
 				      uint8_t *bitmask, uint32_t *bitmask_size)
 {
 	return eu_ctl(debugfd, exec_queue, lrc, bitmask, bitmask_size,
-		      DRM_XE_EUDEBUG_EU_CONTROL_CMD_STOPPED);
+		      PRELIM_DRM_XE_EUDEBUG_EU_CONTROL_CMD_STOPPED);
 }
 
 static inline uint64_t eu_ctl_interrupt_all(int debugfd,
 					    uint64_t exec_queue, uint64_t lrc)
 {
 	return eu_ctl(debugfd, exec_queue, lrc, NULL, 0,
-		      DRM_XE_EUDEBUG_EU_CONTROL_CMD_INTERRUPT_ALL);
+		      PRELIM_DRM_XE_EUDEBUG_EU_CONTROL_CMD_INTERRUPT_ALL);
 }
 
 static inline uint64_t eu_ctl_unlock(int debugfd,
 				     uint64_t exec_queue, uint64_t lrc)
 {
 	return eu_ctl(debugfd, exec_queue, lrc, NULL, 0,
-		      DRM_XE_EUDEBUG_EU_CONTROL_CMD_UNLOCK);
+		      PRELIM_DRM_XE_EUDEBUG_EU_CONTROL_CMD_UNLOCK);
 }
 
 static struct online_debug_data *
@@ -1606,9 +1606,9 @@ static void wait_for_workload_start(struct online_debug_data *data)
 }
 
 static void eu_attention_debug_trigger(struct xe_eudebug_debugger *d,
-				       struct drm_xe_eudebug_event *e)
+				       struct prelim_drm_xe_eudebug_event *e)
 {
-	struct drm_xe_eudebug_event_eu_attention *att = (void *)e;
+	struct prelim_drm_xe_eudebug_event_eu_attention *att = (void *)e;
 	uint32_t *ptr = (uint32_t *)att->bitmask;
 
 	igt_debug("EVENT[%llu] eu-attenttion; threads=%d "
@@ -1623,9 +1623,9 @@ static void eu_attention_debug_trigger(struct xe_eudebug_debugger *d,
 }
 
 static void sync_host_debug_trigger(struct xe_eudebug_debugger *d,
-				    struct drm_xe_eudebug_event *e)
+				    struct prelim_drm_xe_eudebug_event *e)
 {
-	struct drm_xe_eudebug_event_sync_host *s = (void *) e;
+	struct prelim_drm_xe_eudebug_event_sync_host *s = (void *) e;
 
 	igt_debug("EVENT[%llu] sync-host; exec_queue[%llu], "
 		  "lrc[%llu]\n", s->base.seqno,
@@ -1635,9 +1635,9 @@ static void sync_host_debug_trigger(struct xe_eudebug_debugger *d,
 
 
 static void eu_attention_reset_trigger(struct xe_eudebug_debugger *d,
-				       struct drm_xe_eudebug_event *e)
+				       struct prelim_drm_xe_eudebug_event *e)
 {
-	struct drm_xe_eudebug_event_eu_attention *att = (void *)e;
+	struct prelim_drm_xe_eudebug_event_eu_attention *att = (void *)e;
 	uint32_t *ptr = (uint32_t *)att->bitmask;
 	struct online_debug_data *data = d->data;
 
@@ -1665,9 +1665,9 @@ static void eu_attention_reset_trigger(struct xe_eudebug_debugger *d,
  * the resume path waits for all the exceptions of one breakpoint to be queued.
  */
 static void sync_host_reset_trigger(struct xe_eudebug_debugger *d,
-				    struct drm_xe_eudebug_event *e)
+				    struct prelim_drm_xe_eudebug_event *e)
 {
-	struct drm_xe_eudebug_event_sync_host *s = (void *) e;
+	struct prelim_drm_xe_eudebug_event_sync_host *s = (void *) e;
 	struct online_debug_data *data = d->data;
 	struct dim_t w_dim = walker_dimensions(data->thread_count);
 	uint32_t *target;
@@ -1841,7 +1841,7 @@ static int get_stepped_threads_count(struct online_debug_data *data, int threads
 }
 
 static void save_first_exception_trigger(struct xe_eudebug_debugger *d,
-					 struct drm_xe_eudebug_event *e)
+					 struct prelim_drm_xe_eudebug_event *e)
 {
 	struct online_debug_data *data = d->data;
 
@@ -1862,9 +1862,9 @@ static void set_steering_flag(struct online_debug_data *data, uint32_t val)
 
 #define MAX_PREEMPT_TIMEOUT 10ull
 static void eu_attention_resume_trigger(struct xe_eudebug_debugger *d,
-					struct drm_xe_eudebug_event *e)
+					struct prelim_drm_xe_eudebug_event *e)
 {
-	struct drm_xe_eudebug_event_eu_attention *att = (void *) e;
+	struct prelim_drm_xe_eudebug_event_eu_attention *att = (void *) e;
 	struct online_debug_data *data = d->data;
 	uint32_t bitmask_size = att->bitmask_size;
 	uint8_t *bitmask;
@@ -1936,11 +1936,11 @@ static void eu_attention_resume_trigger(struct xe_eudebug_debugger *d,
 }
 
 static void release_stale_sync_host(struct xe_eudebug_debugger *d,
-				    struct drm_xe_eudebug_event_sync_host *es)
+				    struct prelim_drm_xe_eudebug_event_sync_host *es)
 {
 	static const uint32_t cmds[] = {
-		DRM_XE_EUDEBUG_EU_CONTROL_CMD_UNLOCK,
-		DRM_XE_EUDEBUG_EU_CONTROL_CMD_RESUME,
+		PRELIM_DRM_XE_EUDEBUG_EU_CONTROL_CMD_UNLOCK,
+		PRELIM_DRM_XE_EUDEBUG_EU_CONTROL_CMD_RESUME,
 	};
 	struct online_debug_data *data = d->data;
 
@@ -2023,9 +2023,9 @@ static void *held_resume_worker(void *arg)
 }
 
 static void sync_host_held_resume_trigger(struct xe_eudebug_debugger *d,
-					  struct drm_xe_eudebug_event *e)
+					  struct prelim_drm_xe_eudebug_event *e)
 {
-	struct drm_xe_eudebug_event_sync_host *es = (void *) e;
+	struct prelim_drm_xe_eudebug_event_sync_host *es = (void *) e;
 	struct online_debug_data *data = d->data;
 
 	pthread_mutex_lock(&data->mutex);
@@ -2064,9 +2064,9 @@ static void held_resume_join(struct online_debug_data *data)
 }
 
 static void sync_host_resume_trigger(struct xe_eudebug_debugger *d,
-				     struct drm_xe_eudebug_event *e)
+				     struct prelim_drm_xe_eudebug_event *e)
 {
-	struct drm_xe_eudebug_event_sync_host *es = (void *) e;
+	struct prelim_drm_xe_eudebug_event_sync_host *es = (void *) e;
 	struct online_debug_data *data = d->data;
 
 	if (data->flags & TRIGGER_RESUME_DELAYED) {
@@ -2143,9 +2143,9 @@ static void sync_host_resume_trigger(struct xe_eudebug_debugger *d,
 }
 
 static void eu_attention_resume_single_step_trigger(struct xe_eudebug_debugger *d,
-						    struct drm_xe_eudebug_event *e)
+						    struct prelim_drm_xe_eudebug_event *e)
 {
-	struct drm_xe_eudebug_event_eu_attention *att = (void *) e;
+	struct prelim_drm_xe_eudebug_event_eu_attention *att = (void *) e;
 	struct online_debug_data *data = d->data;
 	const int threads = data->thread_count;
 	uint32_t val;
@@ -2247,7 +2247,7 @@ static void eu_attention_resume_single_step_trigger(struct xe_eudebug_debugger *
 #define MAX_EVENT_SIZE (32 * 1024)
 static void read_queued_sync_host_events(struct xe_eudebug_debugger *d)
 {
-	struct drm_xe_eudebug_event_sync_host e = {};
+	struct prelim_drm_xe_eudebug_event_sync_host e = {};
 	struct pollfd p = { .events = POLLIN };
 	int ret;
 
@@ -2267,7 +2267,7 @@ static void read_queued_sync_host_events(struct xe_eudebug_debugger *d)
 			break;
 
 		if (ret == 1 && (p.revents & POLLIN)) {
-			e.base.type = DRM_XE_EUDEBUG_EVENT_READ;
+			e.base.type = PRELIM_DRM_XE_EUDEBUG_EVENT_READ;
 			e.base.flags = 0;
 			e.base.len = sizeof(e);
 
@@ -2278,22 +2278,22 @@ static void read_queued_sync_host_events(struct xe_eudebug_debugger *d)
 			 * In all error cases simply exit. This is recoverable.
 			 */
 			if (ioctl(d->fd,
-				  DRM_XE_EUDEBUG_IOCTL_READ_EVENT,
+				  PRELIM_DRM_XE_EUDEBUG_IOCTL_READ_EVENT,
 				  &e.base))
 				break;
 
 			++d->event_count;
 			xe_eudebug_event_log_write(d->log, &e.base);
 			/* The test is screwed already. Will fail */
-			igt_assert(e.base.type == DRM_XE_EUDEBUG_EVENT_SYNC_HOST);
+			igt_assert(e.base.type == PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST);
 		}
 	} while(1);
 }
 
 static void sync_host_resume_single_step_trigger(struct xe_eudebug_debugger *d,
-						 struct drm_xe_eudebug_event *e)
+						 struct prelim_drm_xe_eudebug_event *e)
 {
-	struct drm_xe_eudebug_event_sync_host *es = (void *) e;
+	struct prelim_drm_xe_eudebug_event_sync_host *es = (void *) e;
 	struct online_debug_data *data = d->data;
 	const int threads = data->thread_count;
 	uint32_t val;
@@ -2450,9 +2450,9 @@ static bool set_resume_on_one_halted_thread(struct online_debug_data *data)
 }
 
 static void sync_host_e64_resume_trigger(struct xe_eudebug_debugger *d,
-					 struct drm_xe_eudebug_event *e)
+					 struct prelim_drm_xe_eudebug_event *e)
 {
-	struct drm_xe_eudebug_event_sync_host *es = (void *) e;
+	struct prelim_drm_xe_eudebug_event_sync_host *es = (void *) e;
 	struct online_debug_data *data = d->data;
 	const int total = data->w_dim.x * data->w_dim.y;
 	uint64_t seqno = 0;
@@ -2471,7 +2471,7 @@ static void sync_host_e64_resume_trigger(struct xe_eudebug_debugger *d,
 	 * resuming on the trailing events. Ignore -EINVAL and -ENOTCONN once
 	 * all threads were resumed, the context may be gone by now.
 	 */
-	ret = __eu_ctl_from_event(d->fd, e, DRM_XE_EUDEBUG_EU_CONTROL_CMD_RESUME, &seqno);
+	ret = __eu_ctl_from_event(d->fd, e, PRELIM_DRM_XE_EUDEBUG_EU_CONTROL_CMD_RESUME, &seqno);
 	if (!ret) {
 		data->last_eu_control_seqno = seqno;
 	} else if (marked > 0 || data->thread_resumed < total ||
@@ -2517,9 +2517,9 @@ static void sync_bar_set_resume_all(struct online_debug_data *data)
 }
 
 static void sync_host_resume_trigger_sync_bar(struct xe_eudebug_debugger *d,
-						  struct drm_xe_eudebug_event *e)
+						  struct prelim_drm_xe_eudebug_event *e)
 {
-	struct drm_xe_eudebug_event_sync_host *es = igt_container_of(e, es, base);
+	struct prelim_drm_xe_eudebug_event_sync_host *es = igt_container_of(e, es, base);
 	struct online_debug_data *data = d->data;
 
 	if (data->single_thread_resumed)
@@ -2641,9 +2641,9 @@ static void *pf_pump_worker(void *arg)
 }
 
 static void sync_host_pf_resume_trigger(struct xe_eudebug_debugger *d,
-					struct drm_xe_eudebug_event *e)
+					struct prelim_drm_xe_eudebug_event *e)
 {
-	struct drm_xe_eudebug_event_sync_host *es = (void *) e;
+	struct prelim_drm_xe_eudebug_event_sync_host *es = (void *) e;
 	struct online_debug_data *data = d->data;
 
 	/*
@@ -2793,9 +2793,9 @@ static void sso_e64_compare_aip(struct online_debug_data *data, uint32_t i)
  */
 #define SINGLE_STEP_STEPS_VERIFY	0x2
 static void sync_host_e64_single_step_resume_trigger(struct xe_eudebug_debugger *d,
-						     struct drm_xe_eudebug_event *e)
+						     struct prelim_drm_xe_eudebug_event *e)
 {
-	struct drm_xe_eudebug_event_sync_host *es = (void *) e;
+	struct prelim_drm_xe_eudebug_event_sync_host *es = (void *) e;
 	struct online_debug_data *data = d->data;
 	int thread_to_resume, i;
 
@@ -2896,12 +2896,12 @@ static void sync_host_e64_single_step_resume_trigger(struct xe_eudebug_debugger 
 }
 
 static void exec_queue_trigger(struct xe_eudebug_debugger *d,
-			       struct drm_xe_eudebug_event *e)
+			       struct prelim_drm_xe_eudebug_event *e)
 {
-	struct drm_xe_eudebug_event_exec_queue *eq = (void *)e;
+	struct prelim_drm_xe_eudebug_event_exec_queue *eq = (void *)e;
 	struct online_debug_data *data = d->data;
 
-	if (e->flags & DRM_XE_EUDEBUG_EVENT_DESTROY)
+	if (e->flags & PRELIM_DRM_XE_EUDEBUG_EVENT_DESTROY)
 		return;
 
 	pthread_mutex_lock(&data->mutex);
@@ -2911,17 +2911,17 @@ static void exec_queue_trigger(struct xe_eudebug_debugger *d,
 }
 
 static void vm_open_trigger(struct xe_eudebug_debugger *d,
-			    struct drm_xe_eudebug_event *e)
+			    struct prelim_drm_xe_eudebug_event *e)
 {
-	struct drm_xe_eudebug_event_vm *vm = (void *)e;
+	struct prelim_drm_xe_eudebug_event_vm *vm = (void *)e;
 	struct online_debug_data *data = d->data;
-	struct drm_xe_eudebug_vm_open vo = {
+	struct prelim_drm_xe_eudebug_vm_open vo = {
 		.vm_handle = vm->vm_handle,
 	};
 	int fd;
 
-	if (e->flags & DRM_XE_EUDEBUG_EVENT_CREATE) {
-		fd = igt_ioctl(d->fd, DRM_XE_EUDEBUG_IOCTL_VM_OPEN, &vo);
+	if (e->flags & PRELIM_DRM_XE_EUDEBUG_EVENT_CREATE) {
+		fd = igt_ioctl(d->fd, PRELIM_DRM_XE_EUDEBUG_IOCTL_VM_OPEN, &vo);
 		igt_assert_lte(0, fd);
 
 		pthread_mutex_lock(&data->mutex);
@@ -2937,23 +2937,23 @@ static void vm_open_trigger(struct xe_eudebug_debugger *d,
 	pthread_mutex_unlock(&data->mutex);
 }
 
-static void online_debug_data_trigger(struct xe_eudebug_debugger *d, struct drm_xe_eudebug_event *e)
+static void online_debug_data_trigger(struct xe_eudebug_debugger *d, struct prelim_drm_xe_eudebug_event *e)
 {
-	struct drm_xe_eudebug_event_vm_bind_op_debug_data *ed = (void *)e;
+	struct prelim_drm_xe_eudebug_event_vm_bind_op_debug_data *ed = (void *)e;
 	struct online_debug_data *data = d->data;
 
-	if (!(e->flags & DRM_XE_EUDEBUG_EVENT_CREATE))
+	if (!(e->flags & PRELIM_DRM_XE_EUDEBUG_EVENT_CREATE))
 		return;
 
-	igt_assert(ed->flags & DRM_XE_VM_BIND_DEBUG_DATA_FLAG_PSEUDO);
+	igt_assert(ed->flags & PRELIM_DRM_XE_VM_BIND_DEBUG_DATA_FLAG_PSEUDO);
 
 	pthread_mutex_lock(&data->mutex);
 	switch (ed->pseudopath) {
-	case DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_SBA_AREA:
+	case PRELIM_DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_SBA_AREA:
 		data->bb_offset = ed->addr;
 		data->bb_size = ed->range;
 		break;
-	case DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_MODULE_AREA:
+	case PRELIM_DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_MODULE_AREA:
 		/*
 		 * The pages mapped underneath the threads to resolve a
 		 * pagefault are annotated the same way. Taking them for the
@@ -2996,7 +2996,7 @@ overwrite_immediate_value_in_common_target_write(struct online_debug_data *data,
 }
 
 static void sync_host_resume_caching_trigger(struct xe_eudebug_debugger *d,
-					     struct drm_xe_eudebug_event *e)
+					     struct prelim_drm_xe_eudebug_event *e)
 {
 	struct online_debug_data *data = d->data;
 	uint32_t val, cur_ip = 0, next_bp;
@@ -3105,7 +3105,7 @@ static void sync_host_resume_caching_trigger(struct xe_eudebug_debugger *d,
 	++data->steps_done;
 
 resume:
-	ret = __eu_ctl_from_event(d->fd, e, DRM_XE_EUDEBUG_EU_CONTROL_CMD_RESUME, &seqno);
+	ret = __eu_ctl_from_event(d->fd, e, PRELIM_DRM_XE_EUDEBUG_EU_CONTROL_CMD_RESUME, &seqno);
 	data->last_eu_control_seqno = seqno;
 	if (data->steps_done < data->instruction_count + 2) {
 		igt_assert_eq(ret, 0);
@@ -3301,7 +3301,7 @@ static uint32_t pf_resolve_faults(struct xe_eudebug_client *c,
 			       get_memory_region(c->fd, data->flags, TARGET_REGION_BITMASK), 0);
 
 	xe_eudebug_client_vm_bind_map_with_debug_data(c, vm, BAD_OFFSET, range, *bo_out, 0, NULL,
-						      DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_MODULE_AREA,
+						      PRELIM_DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_MODULE_AREA,
 						      0, NULL, 0);
 
 	pthread_mutex_lock(&data->mutex);
@@ -3361,8 +3361,8 @@ static void run_online_client(struct xe_eudebug_client *c)
 	struct drm_xe_engine_class_instance hwe = data->hwe;
 	struct drm_xe_ext_set_property ext = {
 		.base.name = DRM_XE_EXEC_QUEUE_EXTENSION_SET_PROPERTY,
-		.property = DRM_XE_EXEC_QUEUE_SET_PROPERTY_EUDEBUG,
-		.value = DRM_XE_EXEC_QUEUE_EUDEBUG_FLAG_ENABLE,
+		.property = PRELIM_DRM_XE_EXEC_QUEUE_SET_PROPERTY_EUDEBUG,
+		.value = PRELIM_DRM_XE_EXEC_QUEUE_EUDEBUG_FLAG_ENABLE,
 	};
 	struct drm_xe_exec_queue_create create = {
 		.instances = to_user_pointer(&hwe),
@@ -3407,7 +3407,7 @@ static void run_online_client(struct xe_eudebug_client *c)
 	}
 	/* Xe3p raises the pagefault as an exception the context has to opt in to */
 	if (data->pf_addr_recorded)
-		ext.value |= DRM_XE_EXEC_QUEUE_EUDEBUG_FLAG_PAGEFAULT_ENABLE;
+		ext.value |= PRELIM_DRM_XE_EXEC_QUEUE_EUDEBUG_FLAG_PAGEFAULT_ENABLE;
 	/* Additional memory for caching check */
 	if ((data->flags & SHADER_CACHING_SRAM) || (data->flags & SHADER_CACHING_VRAM))
 		s_dim.y += data->instruction_count;
@@ -3424,10 +3424,10 @@ static void run_online_client(struct xe_eudebug_client *c)
 		bind_system_allocator(c->fd, create.vm_id);
 
 	xe_eudebug_client_vm_bind_debug_data_add(c, create.vm_id, 0, bb_offset, bb_size,
-						 DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_SBA_AREA,
+						 PRELIM_DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_SBA_AREA,
 						 NULL, NULL, 0);
 	xe_eudebug_client_vm_bind_debug_data_add(c, create.vm_id, 0, target_offset, buf->size,
-						 DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_MODULE_AREA,
+						 PRELIM_DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_MODULE_AREA,
 						 NULL, NULL, 0);
 
 	xe_eudebug_client_exec_queue_create(c, &create);
@@ -3550,9 +3550,9 @@ static void run_online_client_for_e64(struct xe_eudebug_client *c)
 	struct drm_xe_engine_class_instance hwe = data->hwe;
 	struct drm_xe_ext_set_property ext = {
 		.base.name = DRM_XE_EXEC_QUEUE_EXTENSION_SET_PROPERTY,
-		.property = DRM_XE_EXEC_QUEUE_SET_PROPERTY_EUDEBUG,
-		.value = DRM_XE_EXEC_QUEUE_EUDEBUG_FLAG_ENABLE |
-			 DRM_XE_EXEC_QUEUE_EUDEBUG_FLAG_PAGEFAULT_ENABLE,
+		.property = PRELIM_DRM_XE_EXEC_QUEUE_SET_PROPERTY_EUDEBUG,
+		.value = PRELIM_DRM_XE_EXEC_QUEUE_EUDEBUG_FLAG_ENABLE |
+			 PRELIM_DRM_XE_EXEC_QUEUE_EUDEBUG_FLAG_PAGEFAULT_ENABLE,
 	};
 	struct drm_xe_exec_queue_create create = {
 		.instances = to_user_pointer(&hwe),
@@ -3586,10 +3586,10 @@ static void run_online_client_for_e64(struct xe_eudebug_client *c)
 	xe_eudebug_client_exec_queue_create(c, &create);
 
 	xe_eudebug_client_vm_bind_debug_data_add(c, create.vm_id, 0, bb_offset, bb_size,
-						 DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_SBA_AREA,
+						 PRELIM_DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_SBA_AREA,
 						 NULL, NULL, 0);
 	xe_eudebug_client_vm_bind_debug_data_add(c, create.vm_id, 0, target_offset, buf->size,
-						 DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_MODULE_AREA,
+						 PRELIM_DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_MODULE_AREA,
 						 NULL, NULL, 0);
 
 	ibb = xe_bb_create_on_offset(c->fd, create.exec_queue_id, create.vm_id,
@@ -3663,8 +3663,8 @@ static void online_session_destroy(struct xe_eudebug_session *s)
 /* The debug data the client binds carries the target parameters */
 static void online_add_debug_data_triggers(struct xe_eudebug_session *s)
 {
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM, vm_open_trigger);
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_VM, vm_open_trigger);
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
 					online_debug_data_trigger);
 }
 
@@ -3672,9 +3672,9 @@ static void online_add_debug_data_triggers(struct xe_eudebug_session *s)
 static void online_add_attention_triggers(struct xe_eudebug_session *s,
 					  xe_eudebug_trigger_fn handler)
 {
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EU_ATTENTION,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_EU_ATTENTION,
 					eu_attention_debug_trigger);
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EU_ATTENTION, handler);
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_EU_ATTENTION, handler);
 }
 
 /* Session work: interrupt all threads once the workload runs */
@@ -3745,18 +3745,18 @@ static int query_attention_bitmask_size(int fd, int gt)
 	return max_eu_count * DIV_ROUND_UP(threads_per_eu, 8);
 }
 
-static struct drm_xe_eudebug_event_exec_queue *
+static struct prelim_drm_xe_eudebug_event_exec_queue *
 match_attention_with_exec_queue(struct xe_eudebug_event_log *log,
-				struct drm_xe_eudebug_event_eu_attention *ea)
+				struct prelim_drm_xe_eudebug_event_eu_attention *ea)
 {
-	struct drm_xe_eudebug_event_exec_queue *ee;
-	struct drm_xe_eudebug_event *event = NULL, *current = NULL, *matching_destroy = NULL;
+	struct prelim_drm_xe_eudebug_event_exec_queue *ee;
+	struct prelim_drm_xe_eudebug_event *event = NULL, *current = NULL, *matching_destroy = NULL;
 	int lrc_idx;
 
 	xe_eudebug_for_each_event(event, log) {
-		if (event->type == DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE &&
-		    event->flags == DRM_XE_EUDEBUG_EVENT_CREATE) {
-			ee = (struct drm_xe_eudebug_event_exec_queue *)event;
+		if (event->type == PRELIM_DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE &&
+		    event->flags == PRELIM_DRM_XE_EUDEBUG_EVENT_CREATE) {
+			ee = (struct prelim_drm_xe_eudebug_event_exec_queue *)event;
 
 			if (ee->exec_queue_handle != ea->exec_queue_handle)
 				continue;
@@ -3780,9 +3780,9 @@ match_attention_with_exec_queue(struct xe_eudebug_event_log *log,
 			 */
 			current = event;
 			xe_eudebug_for_each_event(current, log) {
-				if (current->type == DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE &&
-				    current->flags == DRM_XE_EUDEBUG_EVENT_DESTROY) {
-					uint8_t offset = sizeof(struct drm_xe_eudebug_event);
+				if (current->type == PRELIM_DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE &&
+				    current->flags == PRELIM_DRM_XE_EUDEBUG_EVENT_DESTROY) {
+					uint8_t offset = sizeof(struct prelim_drm_xe_eudebug_event);
 
 					if (memcmp((uint8_t *)current + offset,
 						   (uint8_t *)event + offset,
@@ -3804,9 +3804,9 @@ match_attention_with_exec_queue(struct xe_eudebug_event_log *log,
 
 static void online_session_check(struct xe_eudebug_session *s)
 {
-	struct drm_xe_eudebug_event_eu_attention *ea = NULL;
-	struct drm_xe_eudebug_event_pagefault *pf = NULL;
-	struct drm_xe_eudebug_event *event = NULL;
+	struct prelim_drm_xe_eudebug_event_eu_attention *ea = NULL;
+	struct prelim_drm_xe_eudebug_event_pagefault *pf = NULL;
+	struct prelim_drm_xe_eudebug_event *event = NULL;
 	struct online_debug_data *data = s->client->data;
 	uint64_t flags = data->flags;
 	bool expect_exception = flags & (DISABLE_EXCEPTIONS | DISABLE_DEBUG_MODE) ? false : true;
@@ -3826,7 +3826,7 @@ static void online_session_check(struct xe_eudebug_session *s)
 
 	if (intel_gen_per_context_eudebug(s->debugger->master_fd)) {
 		xe_eudebug_for_each_event(event, s->debugger->log)
-			if (event->type == DRM_XE_EUDEBUG_EVENT_SYNC_HOST) {
+			if (event->type == PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST) {
 				exception_raised = true;
 				break;
 			}
@@ -3837,14 +3837,14 @@ static void online_session_check(struct xe_eudebug_session *s)
 
 	bitmask_size = query_attention_bitmask_size(s->debugger->master_fd, data->hwe.gt_id);
 	xe_eudebug_for_each_event(event, s->debugger->log) {
-		if (event->type == DRM_XE_EUDEBUG_EVENT_EU_ATTENTION) {
-			ea = (struct drm_xe_eudebug_event_eu_attention *)event;
+		if (event->type == PRELIM_DRM_XE_EUDEBUG_EVENT_EU_ATTENTION) {
+			ea = (struct prelim_drm_xe_eudebug_event_eu_attention *)event;
 
-			igt_assert(event->flags == DRM_XE_EUDEBUG_EVENT_STATE_CHANGE);
+			igt_assert(event->flags == PRELIM_DRM_XE_EUDEBUG_EVENT_STATE_CHANGE);
 			igt_assert_eq(ea->bitmask_size, bitmask_size);
 			igt_assert(match_attention_with_exec_queue(s->debugger->log, ea));
 			exception_raised = true;
-		} else if (event->type == DRM_XE_EUDEBUG_EVENT_PAGEFAULT) {
+		} else if (event->type == PRELIM_DRM_XE_EUDEBUG_EVENT_PAGEFAULT) {
 			uint32_t after_offset = bitmask_size / sizeof(uint32_t);
 			uint32_t resolved_offset = bitmask_size / sizeof(uint32_t) * 2;
 			uint32_t *ptr = NULL;
@@ -3973,12 +3973,12 @@ static void online_session_check(struct xe_eudebug_session *s)
 }
 
 static void ufence_ack_trigger(struct xe_eudebug_debugger *d,
-			       struct drm_xe_eudebug_event *e)
+			       struct prelim_drm_xe_eudebug_event *e)
 {
-	struct drm_xe_eudebug_event_vm_bind_ufence *ef = (void *)e;
+	struct prelim_drm_xe_eudebug_event_vm_bind_ufence *ef = (void *)e;
 	struct online_debug_data *data = d->data;
 
-	if (e->flags & DRM_XE_EUDEBUG_EVENT_CREATE) {
+	if (e->flags & PRELIM_DRM_XE_EUDEBUG_EVENT_CREATE) {
 		xe_eudebug_ack_ufence(d->fd, ef);
 		pthread_mutex_lock(&data->mutex);
 		data->acked = true;
@@ -3987,12 +3987,12 @@ static void ufence_ack_trigger(struct xe_eudebug_debugger *d,
 }
 
 static void ufence_ack_set_bp_trigger(struct xe_eudebug_debugger *d,
-				      struct drm_xe_eudebug_event *e)
+				      struct prelim_drm_xe_eudebug_event *e)
 {
-	struct drm_xe_eudebug_event_vm_bind_ufence *ef = (void *)e;
+	struct prelim_drm_xe_eudebug_event_vm_bind_ufence *ef = (void *)e;
 	struct online_debug_data *data = d->data;
 
-	if (e->flags & DRM_XE_EUDEBUG_EVENT_CREATE) {
+	if (e->flags & PRELIM_DRM_XE_EUDEBUG_EVENT_CREATE) {
 		set_breakpoint_once(d, data);
 		xe_eudebug_ack_ufence(d->fd, ef);
 	}
@@ -4035,9 +4035,9 @@ static bool debugger_target_gone(struct xe_eudebug_debugger *d)
 }
 
 static void pagefault_trigger(struct xe_eudebug_debugger *d,
-			      struct drm_xe_eudebug_event *e)
+			      struct prelim_drm_xe_eudebug_event *e)
 {
-	struct drm_xe_eudebug_event_pagefault *pf = igt_container_of(e, pf, base);
+	struct prelim_drm_xe_eudebug_event_pagefault *pf = igt_container_of(e, pf, base);
 	struct online_debug_data *data = d->data;
 	uint32_t attn_size = pf->bitmask_size / 3;
 	int attn_size_as_u32 = attn_size / sizeof(uint32_t);
@@ -4195,15 +4195,15 @@ static void test_basic_online(int fd, struct drm_xe_engine_class_instance *hwe, 
 
 	s = online_session_create(fd, hwe, flags, NULL);
 
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM, vm_open_trigger);
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_VM, vm_open_trigger);
 	online_add_attention_triggers(s, eu_attention_resume_trigger);
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
 					ufence_ack_trigger);
 
 	/* Per context debug */
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 					sync_host_debug_trigger);
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 					sync_host_resume_trigger);
 
 	xe_eudebug_session_run(s);
@@ -4225,11 +4225,11 @@ static void test_breakpoint_not_debuggable_per_context_debug(int fd,
 	s = xe_eudebug_session_create(fd, run_online_client, NULL, data);
 	s->client->allow_dead_client = true;
 
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_VM,
 					vm_open_trigger);
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
 						online_debug_data_trigger);
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
 					ufence_ack_trigger);
 
 	igt_assert_eq(xe_eudebug_debugger_attach(s->debugger, s->client), 0);
@@ -4283,17 +4283,17 @@ static void test_set_breakpoint_online(int fd, struct drm_xe_engine_class_instan
 
 	s = online_session_create(fd, hwe, flags, NULL);
 
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE,
 					exec_queue_trigger);
 	online_add_debug_data_triggers(s);
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
 					ufence_ack_set_bp_trigger);
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EU_ATTENTION,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_EU_ATTENTION,
 					eu_attention_resume_trigger);
 	/* Per context debug */
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 					sync_host_debug_trigger);
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 					sync_host_resume_trigger);
 
 	xe_eudebug_session_run(s);
@@ -4350,19 +4350,19 @@ static void test_set_breakpoint_online_sigint_debugger(int fd,
 
 		s->client->allow_dead_client = true;
 
-		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE,
+		xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE,
 						exec_queue_trigger);
 		online_add_debug_data_triggers(s);
-		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+		xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
 						ufence_ack_set_bp_trigger);
-		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EU_ATTENTION,
+		xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_EU_ATTENTION,
 						eu_attention_resume_trigger);
 		/* Per context debug */
-		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+		xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 						sync_host_debug_trigger);
-		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+		xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 						sync_host_resume_trigger);
-		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
+		xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
 						online_debug_data_trigger);
 
 
@@ -4510,10 +4510,10 @@ static void test_pagefault_online(int fd, struct drm_xe_engine_class_instance *h
 	}
 	s = xe_eudebug_session_create(fd, run_online_client, NULL, data);
 
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE,
 					exec_queue_trigger);
 	online_add_debug_data_triggers(s);
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
 					ufence_ack_trigger);
 
 	/*
@@ -4522,13 +4522,13 @@ static void test_pagefault_online(int fd, struct drm_xe_engine_class_instance *h
 	 * threads are released, through the sync host flow.
 	 */
 	if (intel_gen_per_context_eudebug(fd)) {
-		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+		xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 						sync_host_debug_trigger);
-		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+		xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 						sync_host_pf_resume_trigger);
 	} else {
 		online_add_attention_triggers(s, eu_attention_resume_trigger);
-		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_PAGEFAULT,
+		xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_PAGEFAULT,
 						pagefault_trigger);
 	}
 
@@ -4560,12 +4560,12 @@ static void test_preemption(int fd, struct drm_xe_engine_class_instance *hwe)
 	other = xe_eudebug_client_create(fd, run_online_client, other_data);
 
 	online_add_attention_triggers(s, eu_attention_resume_trigger);
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
 					ufence_ack_trigger);
 	/* Per context debug */
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 					sync_host_debug_trigger);
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 					sync_host_resume_trigger);
 
 	xe_eudebug_session_start(s);
@@ -4626,25 +4626,25 @@ static void test_basic_online_for_e64(int fd, struct drm_xe_engine_class_instanc
 	data = online_debug_data_create(fd, hwe, flags);
 	s = xe_eudebug_session_create(fd, run_online_client_for_e64, NULL, data);
 
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 					sync_host_debug_trigger);
 
 	/* Per context debug */
 	if (flags & SHADER_SINGLE_STEP)
-		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+		xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 						sync_host_e64_single_step_resume_trigger);
 	else
-		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+		xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 						sync_host_e64_resume_trigger);
 
 	/* for e64 pagefault read testcase */
-	/* for DRM_XE_EUDEBUG_IOCTL_VM_OPEN */
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM, vm_open_trigger);
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
+	/* for PRELIM_DRM_XE_EUDEBUG_IOCTL_VM_OPEN */
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_VM, vm_open_trigger);
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
 						online_debug_data_trigger);
 
 	/* Long Running mode and Pagefault mode of vm requies to ack ufenc for vm_bind */
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
 					ufence_ack_trigger);
 	xe_eudebug_session_run(s);
 
@@ -4685,17 +4685,17 @@ static void test_interrupt_sync_bar(int fd, struct drm_xe_engine_class_instance 
 						     60 * 5);
 	s->debugger = xe_eudebug_debugger_create(fd, data);
 
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 					sync_host_debug_trigger);
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 					sync_host_resume_trigger_sync_bar);
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE,
 					exec_queue_trigger);
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_VM,
 					vm_open_trigger);
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
 					online_debug_data_trigger);
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
 					ufence_ack_trigger);
 
 	igt_assert_eq(xe_eudebug_debugger_attach(s->debugger, s->client), 0);
@@ -4880,7 +4880,7 @@ static struct drm_xe_engine_class_instance *pick_copy(int fd, int gt)
 static void check_held_workload(struct xe_eudebug_session *s)
 {
 	struct online_debug_data *data = s->priv;
-	struct drm_xe_eudebug_event *event;
+	struct prelim_drm_xe_eudebug_event *event;
 	struct gpgpu_shader *kernel;
 	uint8_t *bb;
 	uint64_t bb_offset;
@@ -4900,15 +4900,15 @@ static void check_held_workload(struct xe_eudebug_session *s)
 	 * still do with it: whether its queue is alive is checked by the
 	 * caller, and its batch has to be still readable below.
 	 */
-	if (event->type == DRM_XE_EUDEBUG_EVENT_EU_ATTENTION) {
-		struct drm_xe_eudebug_event_eu_attention *att = (void *)event;
+	if (event->type == PRELIM_DRM_XE_EUDEBUG_EVENT_EU_ATTENTION) {
+		struct prelim_drm_xe_eudebug_event_eu_attention *att = (void *)event;
 		uint32_t bitmask_size = att->bitmask_size;
 		uint8_t *bitmask = calloc(1, bitmask_size);
 		int ret, i;
 
 		igt_assert(bitmask);
 		ret = __eu_ctl(s->debugger->fd, att->exec_queue_handle, att->lrc_handle,
-			       bitmask, &bitmask_size, DRM_XE_EUDEBUG_EU_CONTROL_CMD_STOPPED,
+			       bitmask, &bitmask_size, PRELIM_DRM_XE_EUDEBUG_EU_CONTROL_CMD_STOPPED,
 			       NULL);
 		igt_assert_f(!ret, "Debugger lost the held workload: EU control failed with %s, "
 			     "its exec queue was banned\n", strerror(-ret));
@@ -4918,7 +4918,7 @@ static void check_held_workload(struct xe_eudebug_session *s)
 				     "Threads stopped on the breakpoint run again before the resume\n");
 		free(bitmask);
 	} else {
-		igt_assert_eq(event->type, DRM_XE_EUDEBUG_EVENT_SYNC_HOST);
+		igt_assert_eq(event->type, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST);
 	}
 
 	igt_assert(vm_fd != -1 && bb_size);
@@ -5006,16 +5006,16 @@ static void test_breakpoint_held(int fd, struct drm_xe_engine_class_instance *hw
 	online_add_debug_data_triggers(s);
 	/* Per context debug reports the stopped workload as a sync host event */
 	if (intel_gen_per_context_eudebug(fd)) {
-		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+		xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 						save_first_exception_trigger);
-		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+		xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 						sync_host_held_resume_trigger);
 	} else {
-		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EU_ATTENTION,
+		xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_EU_ATTENTION,
 						save_first_exception_trigger);
 		online_add_attention_triggers(s, eu_attention_resume_trigger);
 	}
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
 					ufence_ack_trigger);
 
 	xe_eudebug_session_start(s);
@@ -5090,24 +5090,24 @@ static void test_reset_with_attention_online(int fd, struct drm_xe_engine_class_
 
 	/* The sync host reset path reads the target to see the dispatch stop. */
 	online_add_debug_data_triggers(s1);
-	xe_eudebug_debugger_add_trigger(s1->debugger, DRM_XE_EUDEBUG_EVENT_EU_ATTENTION,
+	xe_eudebug_debugger_add_trigger(s1->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_EU_ATTENTION,
 					eu_attention_reset_trigger);
-	xe_eudebug_debugger_add_trigger(s1->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+	xe_eudebug_debugger_add_trigger(s1->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
 					ufence_ack_trigger);
 	/* Per context debug */
-	xe_eudebug_debugger_add_trigger(s1->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+	xe_eudebug_debugger_add_trigger(s1->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 					sync_host_reset_trigger);
 
 	xe_eudebug_session_run(s1);
 	xe_eudebug_session_destroy(s1);
 
 	s2 = xe_eudebug_session_create(fd, run_online_client, NULL, data);
-	xe_eudebug_debugger_add_trigger(s2->debugger, DRM_XE_EUDEBUG_EVENT_EU_ATTENTION,
+	xe_eudebug_debugger_add_trigger(s2->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_EU_ATTENTION,
 					eu_attention_resume_trigger);
-	xe_eudebug_debugger_add_trigger(s2->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+	xe_eudebug_debugger_add_trigger(s2->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
 					ufence_ack_trigger);
 	/* Per context debug */
-	xe_eudebug_debugger_add_trigger(s2->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+	xe_eudebug_debugger_add_trigger(s2->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 					sync_host_resume_trigger);
 
 	xe_eudebug_session_run(s2);
@@ -5184,16 +5184,16 @@ static void test_interrupt_all(int fd, struct drm_xe_engine_class_instance *hwe,
 
 	s = online_session_create(fd, hwe, flags, online_interrupt_all_end_loop_work);
 
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE,
 					exec_queue_trigger);
 	online_add_attention_triggers(s, eu_attention_resume_trigger);
 	/* Per context debug */
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 					sync_host_debug_trigger);
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 					sync_host_resume_trigger);
 	online_add_debug_data_triggers(s);
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
 					ufence_ack_trigger);
 
 	xe_eudebug_session_run(s);
@@ -5235,23 +5235,23 @@ static void test_interrupt_other_two_sessions(int fd, struct drm_xe_engine_class
 	data = online_debug_data_create(fd, hwe, flags);
 	s = xe_eudebug_session_create(fd, run_online_client, NULL, data);
 
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE,
 					exec_queue_trigger);
 
 	if (intel_gen_per_context_eudebug(fd)) {
 		/* Per context debug */
-		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+		xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 						sync_host_debug_trigger);
-		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+		xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 						sync_host_resume_trigger);
-		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+		xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 						save_first_exception_trigger);
 	}
 
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM, vm_open_trigger);
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_VM, vm_open_trigger);
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
 						online_debug_data_trigger);
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
 					ufence_ack_trigger);
 
 	igt_assert_eq(xe_eudebug_debugger_attach(s->debugger, s->client), 0);
@@ -5265,23 +5265,23 @@ static void test_interrupt_other_two_sessions(int fd, struct drm_xe_engine_class
 	debugee_data = online_debug_data_create(fd, hwe, flags);
 	debugee_s = xe_eudebug_session_create(fd, run_online_client, NULL, debugee_data);
 
-	xe_eudebug_debugger_add_trigger(debugee_s->debugger, DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE,
+	xe_eudebug_debugger_add_trigger(debugee_s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE,
 					exec_queue_trigger);
 
 	if (intel_gen_per_context_eudebug(fd)) {
 		/* Per context debug */
-		xe_eudebug_debugger_add_trigger(debugee_s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+		xe_eudebug_debugger_add_trigger(debugee_s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 						sync_host_debug_trigger);
-		xe_eudebug_debugger_add_trigger(debugee_s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+		xe_eudebug_debugger_add_trigger(debugee_s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 						sync_host_resume_trigger);
-		xe_eudebug_debugger_add_trigger(debugee_s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+		xe_eudebug_debugger_add_trigger(debugee_s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 						save_first_exception_trigger);
 	}
 
-	xe_eudebug_debugger_add_trigger(debugee_s->debugger, DRM_XE_EUDEBUG_EVENT_VM, vm_open_trigger);
-	xe_eudebug_debugger_add_trigger(debugee_s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
+	xe_eudebug_debugger_add_trigger(debugee_s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_VM, vm_open_trigger);
+	xe_eudebug_debugger_add_trigger(debugee_s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
 						online_debug_data_trigger);
-	xe_eudebug_debugger_add_trigger(debugee_s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+	xe_eudebug_debugger_add_trigger(debugee_s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
 					ufence_ack_trigger);
 
 	igt_assert_eq(xe_eudebug_debugger_attach(debugee_s->debugger, debugee_s->client), 0);
@@ -5307,7 +5307,7 @@ static void test_interrupt_other_two_sessions(int fd, struct drm_xe_engine_class
 		 */
 		eu_ctl(debugee_s->debugger->fd,
 		       debugee_data->exec_queue_handle, debugee_data->lrc_handle, NULL, 0,
-		       DRM_XE_EUDEBUG_EU_CONTROL_CMD_INTERRUPT_ALL);
+		       PRELIM_DRM_XE_EUDEBUG_EU_CONTROL_CMD_INTERRUPT_ALL);
 		ret = wait_for_exception(data, STARTUP_TIMEOUT_MS);
 		set_steering_flag(data, STEERING_END_LOOP);
 		igt_assert_f(ret, "Exception arrived for wrong context.\n");
@@ -5320,7 +5320,7 @@ static void test_interrupt_other_two_sessions(int fd, struct drm_xe_engine_class
 		 */
 		igt_assert_eq(__eu_ctl(debugee_s->debugger->fd,
 				       debugee_data->exec_queue_handle, debugee_data->lrc_handle,
-				       NULL, 0, DRM_XE_EUDEBUG_EU_CONTROL_CMD_INTERRUPT_ALL, NULL),
+				       NULL, 0, PRELIM_DRM_XE_EUDEBUG_EU_CONTROL_CMD_INTERRUPT_ALL, NULL),
 			      flags & DISABLE_DEBUG_MODE ? -ENOENT : -EBUSY);
 		xe_force_gt_reset_async(s->debugger->master_fd, debugee_data->hwe.gt_id);
 	}
@@ -5435,10 +5435,10 @@ static void end_first_loop(int fd, struct xe_eudebug_session *s)
 	pthread_mutex_unlock(&data->mutex);
 
 	d = xe_eudebug_debugger_create(fd, data);
-	xe_eudebug_debugger_add_trigger(d, DRM_XE_EUDEBUG_EVENT_VM, vm_open_trigger);
-	xe_eudebug_debugger_add_trigger(d, DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
+	xe_eudebug_debugger_add_trigger(d, PRELIM_DRM_XE_EUDEBUG_EVENT_VM, vm_open_trigger);
+	xe_eudebug_debugger_add_trigger(d, PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
 					online_debug_data_trigger);
-	xe_eudebug_debugger_add_trigger(d, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+	xe_eudebug_debugger_add_trigger(d, PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
 					ufence_ack_trigger);
 	igt_assert_eq(xe_eudebug_debugger_attach(d, s->client), 0);
 	xe_eudebug_debugger_start_worker(d);
@@ -5471,23 +5471,23 @@ static void test_interrupt_other(int fd, struct drm_xe_engine_class_instance *hw
 	if (intel_gen_per_context_eudebug(fd))
 		data->steering_control = STEERING_CONTROL_LOOP;
 
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE,
 					exec_queue_trigger);
 
 	if (intel_gen_per_context_eudebug(fd)) {
 		/* Per context debug */
-		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+		xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 						sync_host_debug_trigger);
-		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+		xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 						sync_host_resume_trigger);
-		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+		xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 						save_first_exception_trigger);
 	} else {
 		online_add_attention_triggers(s, eu_attention_resume_trigger);
 	}
 
 	online_add_debug_data_triggers(s);
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
 					ufence_ack_trigger);
 
 	igt_assert_eq(xe_eudebug_debugger_attach(s->debugger, s->client), 0);
@@ -5537,7 +5537,7 @@ static void test_interrupt_other(int fd, struct drm_xe_engine_class_instance *hw
 		igt_for_milliseconds(STARTUP_TIMEOUT_MS) {
 			ret = __eu_ctl(s->debugger->fd,
 				       debugee_data->exec_queue_handle, debugee_data->lrc_handle,
-				       NULL, 0, DRM_XE_EUDEBUG_EU_CONTROL_CMD_INTERRUPT_ALL, NULL);
+				       NULL, 0, PRELIM_DRM_XE_EUDEBUG_EU_CONTROL_CMD_INTERRUPT_ALL, NULL);
 			if (ret != -EINVAL)
 				break;
 			usleep(10 * 1000);
@@ -5562,7 +5562,7 @@ static void test_interrupt_other(int fd, struct drm_xe_engine_class_instance *hw
 		 */
 		igt_assert_eq(__eu_ctl(s->debugger->fd,
 				       debugee_data->exec_queue_handle, debugee_data->lrc_handle,
-				       NULL, 0, DRM_XE_EUDEBUG_EU_CONTROL_CMD_INTERRUPT_ALL, NULL),
+				       NULL, 0, PRELIM_DRM_XE_EUDEBUG_EU_CONTROL_CMD_INTERRUPT_ALL, NULL),
 			      flags & DISABLE_DEBUG_MODE ? -ENOENT : -EBUSY);
 		if (flags & LOOP_END_STEERING)
 			end_first_loop(fd, s);
@@ -5620,16 +5620,16 @@ static void test_tdctl_parameters(int fd, struct drm_xe_engine_class_instance *h
 	s = online_session_create(fd, hwe, flags, NULL);
 	data = s->priv;
 
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE,
 					exec_queue_trigger);
 	online_add_attention_triggers(s, eu_attention_resume_trigger);
 	online_add_debug_data_triggers(s);
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
 					ufence_ack_trigger);
 	/* Per context debug */
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 					sync_host_debug_trigger);
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 					sync_host_resume_trigger);
 
 	xe_eudebug_session_start(s);
@@ -5644,13 +5644,13 @@ static void test_tdctl_parameters(int fd, struct drm_xe_engine_class_instance *h
 	igt_assert(__eu_ctl(s->debugger->fd,
 			    data->exec_queue_handle, data->lrc_handle + 1,
 			    attention_bitmask, &bitmask_size,
-			    DRM_XE_EUDEBUG_EU_CONTROL_CMD_INTERRUPT_ALL, NULL) == -EINVAL);
+			    PRELIM_DRM_XE_EUDEBUG_EU_CONTROL_CMD_INTERRUPT_ALL, NULL) == -EINVAL);
 
 	/* fail on invalid exec_queue_handle */
 	igt_assert(__eu_ctl(s->debugger->fd,
 			    data->exec_queue_handle + 1, data->lrc_handle,
 			    attention_bitmask, &bitmask_size,
-			    DRM_XE_EUDEBUG_EU_CONTROL_CMD_INTERRUPT_ALL, NULL) == -EINVAL);
+			    PRELIM_DRM_XE_EUDEBUG_EU_CONTROL_CMD_INTERRUPT_ALL, NULL) == -EINVAL);
 
 	/*
 	 * bitmask size must be aligned to sizeof(u32) for all commands
@@ -5660,11 +5660,11 @@ static void test_tdctl_parameters(int fd, struct drm_xe_engine_class_instance *h
 	igt_assert(__eu_ctl(s->debugger->fd,
 			    data->exec_queue_handle, data->lrc_handle,
 			    attention_bitmask, &bitmask_size,
-			    DRM_XE_EUDEBUG_EU_CONTROL_CMD_STOPPED, NULL) == -EINVAL);
+			    PRELIM_DRM_XE_EUDEBUG_EU_CONTROL_CMD_STOPPED, NULL) == -EINVAL);
 	bitmask_size = 0;
 
 	/* fail on invalid command */
-	random_command = random() | (DRM_XE_EUDEBUG_EU_CONTROL_CMD_RESUME + 1);
+	random_command = random() | (PRELIM_DRM_XE_EUDEBUG_EU_CONTROL_CMD_RESUME + 1);
 	igt_assert(__eu_ctl(s->debugger->fd,
 			    data->exec_queue_handle, data->lrc_handle,
 			    attention_bitmask, &bitmask_size, random_command, NULL) == -EINVAL);
@@ -5686,7 +5686,7 @@ static void test_tdctl_parameters(int fd, struct drm_xe_engine_class_instance *h
 }
 
 static void eu_debugger_detach_trigger(struct xe_eudebug_debugger *d,
-				       struct drm_xe_eudebug_event *event)
+				       struct prelim_drm_xe_eudebug_event *event)
 {
 	struct online_debug_data *data = d->data;
 	uint64_t c_pid;
@@ -5727,7 +5727,7 @@ static void eu_debugger_detach_trigger(struct xe_eudebug_debugger *d,
 	* triggers that are performing actions as we know the
 	* resources may be already removed.
 	*/
-	xe_eudebug_debugger_remove_trigger(d, DRM_XE_EUDEBUG_EVENT_VM, vm_open_trigger);
+	xe_eudebug_debugger_remove_trigger(d, PRELIM_DRM_XE_EUDEBUG_EVENT_VM, vm_open_trigger);
 
 	ret = __xe_eudebug_connect(d->master_fd, c_fd, c_pid, 0);
 	igt_assert(ret >= 0);
@@ -5756,21 +5756,21 @@ static void eu_debugger_detach_trigger(struct xe_eudebug_debugger *d,
  */
 static void test_interrupt_reconnect(int fd, struct drm_xe_engine_class_instance *hwe, uint64_t flags)
 {
-	struct drm_xe_eudebug_event *e = NULL;
+	struct prelim_drm_xe_eudebug_event *e = NULL;
 	struct xe_eudebug_session *s;
 
 	s = online_session_create(fd, hwe, flags, online_interrupt_all_work);
 
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE,
 					exec_queue_trigger);
 	online_add_attention_triggers(s, eu_debugger_detach_trigger);
 	online_add_debug_data_triggers(s);
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
 					ufence_ack_trigger);
 	/* Per context debug */
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 					sync_host_debug_trigger);
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 					eu_debugger_detach_trigger);
 
 	xe_eudebug_session_run(s);
@@ -5781,8 +5781,8 @@ static void test_interrupt_reconnect(int fd, struct drm_xe_engine_class_instance
 
 	/* We expect workload reset, so no attention/sync_host should be raised */
 	xe_eudebug_for_each_event(e, s->debugger->log) {
-		igt_assert(e->type != DRM_XE_EUDEBUG_EVENT_EU_ATTENTION);
-		igt_assert(e->type != DRM_XE_EUDEBUG_EVENT_SYNC_HOST);
+		igt_assert(e->type != PRELIM_DRM_XE_EUDEBUG_EVENT_EU_ATTENTION);
+		igt_assert(e->type != PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST);
 	}
 
 	online_session_destroy(s);
@@ -5816,12 +5816,12 @@ static void test_single_step(int fd, struct drm_xe_engine_class_instance *hwe, u
 
 	online_add_attention_triggers(s, eu_attention_resume_single_step_trigger);
 	online_add_debug_data_triggers(s);
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
 					ufence_ack_trigger);
 
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 					sync_host_debug_trigger);
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 					sync_host_resume_single_step_trigger);
 
 	xe_eudebug_session_run(s);
@@ -5830,7 +5830,7 @@ static void test_single_step(int fd, struct drm_xe_engine_class_instance *hwe, u
 }
 
 static void eu_debugger_ndetach_trigger(struct xe_eudebug_debugger *d,
-					struct drm_xe_eudebug_event *event)
+					struct prelim_drm_xe_eudebug_event *event)
 {
 	struct online_debug_data *data = d->data;
 
@@ -5865,16 +5865,16 @@ static void test_debugger_reopen(int fd, struct drm_xe_engine_class_instance *hw
 	data = s->priv;
 
 	online_add_attention_triggers(s, eu_attention_resume_trigger);
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EU_ATTENTION,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_EU_ATTENTION,
 					eu_debugger_ndetach_trigger);
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
 					ufence_ack_trigger);
 	/* Per context debug */
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 					sync_host_debug_trigger);
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 					sync_host_resume_trigger);
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 					eu_debugger_ndetach_trigger);
 
 
@@ -5930,21 +5930,21 @@ static void test_caching(int fd, struct drm_xe_engine_class_instance *hwe, uint6
 	s->debugger = xe_eudebug_debugger_create(fd, data);
 	s->priv = data;
 
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM, vm_open_trigger);
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_VM, vm_open_trigger);
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
 					online_debug_data_trigger);
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
 					ufence_ack_trigger);
 
 	if (intel_gen_per_context_eudebug(fd)) {
-		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+		xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 						sync_host_debug_trigger);
-		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+		xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 						sync_host_resume_caching_trigger);
 	} else {
-		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EU_ATTENTION,
+		xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_EU_ATTENTION,
 						eu_attention_debug_trigger);
-		xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_EU_ATTENTION,
+		xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_EU_ATTENTION,
 						sync_host_resume_caching_trigger);
 	}
 
@@ -6064,13 +6064,13 @@ static void test_many_sessions_on_tiles(int fd, bool multi_tile)
 		s[i] = xe_eudebug_session_create(fd, run_online_client, NULL, data[i]);
 
 		online_add_attention_triggers(s[i], save_first_exception_trigger);
-		xe_eudebug_debugger_add_trigger(s[i]->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+		xe_eudebug_debugger_add_trigger(s[i]->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
 						ufence_ack_trigger);
 
 		/* Per context debug */
-		xe_eudebug_debugger_add_trigger(s[i]->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+		xe_eudebug_debugger_add_trigger(s[i]->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 						sync_host_debug_trigger);
-		xe_eudebug_debugger_add_trigger(s[i]->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+		xe_eudebug_debugger_add_trigger(s[i]->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 						save_first_exception_trigger);
 
 		igt_assert_eq(xe_eudebug_debugger_attach(s[i]->debugger, s[i]->client), 0);
@@ -6096,15 +6096,15 @@ static void test_many_sessions_on_tiles(int fd, bool multi_tile)
 
 				usleep(WORKLOAD_DELAY_US);
 				if (intel_gen_per_context_eudebug(fd)) {
-					struct drm_xe_eudebug_event_sync_host *seus;
-					seus = (struct drm_xe_eudebug_event_sync_host *)data[i]->exception_event;
+					struct prelim_drm_xe_eudebug_event_sync_host *seus;
+					seus = (struct prelim_drm_xe_eudebug_event_sync_host *)data[i]->exception_event;
 					eu_ctl_resume(s[i]->debugger->master_fd, s[i]->debugger->fd,
 						      seus->exec_queue_handle, seus->lrc_handle, NULL, 0);
 					free(seus);
 				}
 				else {
-					struct drm_xe_eudebug_event_eu_attention *eus;
-					eus = (struct drm_xe_eudebug_event_eu_attention *)data[i]->exception_event;
+					struct prelim_drm_xe_eudebug_event_eu_attention *eus;
+					eus = (struct prelim_drm_xe_eudebug_event_eu_attention *)data[i]->exception_event;
 					eu_ctl_resume(s[i]->debugger->master_fd, s[i]->debugger->fd,
 						      eus->exec_queue_handle,
 						      eus->lrc_handle, eus->bitmask, eus->bitmask_size);
@@ -6181,12 +6181,12 @@ static void test_breakpoint_many_contexts(int *fd)
 		data[i] = online_debug_data_create(*fd, hwe[i], flags);
 		s[i] = xe_eudebug_session_create(*fd, run_online_client, NULL, data[i]);
 
-		xe_eudebug_debugger_add_trigger(s[i]->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+		xe_eudebug_debugger_add_trigger(s[i]->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
 						ufence_ack_trigger);
 		/* Per context debug */
-		xe_eudebug_debugger_add_trigger(s[i]->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+		xe_eudebug_debugger_add_trigger(s[i]->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 						sync_host_debug_trigger);
-		xe_eudebug_debugger_add_trigger(s[i]->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+		xe_eudebug_debugger_add_trigger(s[i]->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 						save_first_exception_trigger);
 
 		igt_assert_eq(xe_eudebug_debugger_attach(s[i]->debugger, s[i]->client), 0);
@@ -6199,8 +6199,8 @@ static void test_breakpoint_many_contexts(int *fd)
 		igt_assert(!wait_for_exception(data[i], STARTUP_TIMEOUT_MS));
 
 	for (i = n - 1; i >= 0; i--) {
-		struct drm_xe_eudebug_event_sync_host *eus =
-		(struct drm_xe_eudebug_event_sync_host *)data[i]->exception_event;
+		struct prelim_drm_xe_eudebug_event_sync_host *eus =
+		(struct prelim_drm_xe_eudebug_event_sync_host *)data[i]->exception_event;
 
 		eu_ctl_resume(s[i]->debugger->master_fd, s[i]->debugger->fd,
 			      eus->exec_queue_handle, eus->lrc_handle, NULL, 0);
@@ -6247,20 +6247,20 @@ static void test_interrupt_one_of_many_contexts(int *fd)
 		data[i] = online_debug_data_create(*fd, hwe[i], flags);
 		s[i] = xe_eudebug_session_create(*fd, run_online_client, NULL, data[i]);
 
-		xe_eudebug_debugger_add_trigger(s[i]->debugger, DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE,
+		xe_eudebug_debugger_add_trigger(s[i]->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE,
 						exec_queue_trigger);
 
 		/* Per context debug */
-		xe_eudebug_debugger_add_trigger(s[i]->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+		xe_eudebug_debugger_add_trigger(s[i]->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 						sync_host_debug_trigger);
-		xe_eudebug_debugger_add_trigger(s[i]->debugger, DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
+		xe_eudebug_debugger_add_trigger(s[i]->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST,
 						sync_host_resume_trigger);
 
-		xe_eudebug_debugger_add_trigger(s[i]->debugger, DRM_XE_EUDEBUG_EVENT_VM,
+		xe_eudebug_debugger_add_trigger(s[i]->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_VM,
 						vm_open_trigger);
-		xe_eudebug_debugger_add_trigger(s[i]->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
+		xe_eudebug_debugger_add_trigger(s[i]->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
 							online_debug_data_trigger);
-		xe_eudebug_debugger_add_trigger(s[i]->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+		xe_eudebug_debugger_add_trigger(s[i]->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
 						ufence_ack_trigger);
 
 		igt_assert_eq(xe_eudebug_debugger_attach(s[i]->debugger, s[i]->client), 0);
@@ -6279,7 +6279,7 @@ static void test_interrupt_one_of_many_contexts(int *fd)
 	pthread_mutex_unlock(&data[to_interrupt]->mutex);
 
 	for (i = 0; i < n; i++) {
-		struct drm_xe_eudebug_event *event = NULL;
+		struct prelim_drm_xe_eudebug_event *event = NULL;
 
 		set_steering_flag(data[i], STEERING_END_LOOP);
 
@@ -6291,7 +6291,7 @@ static void test_interrupt_one_of_many_contexts(int *fd)
 			online_session_check(s[i]);
 		} else {
 			xe_eudebug_for_each_event(event, s[i]->debugger->log)
-				if (event->type == DRM_XE_EUDEBUG_EVENT_SYNC_HOST)
+				if (event->type == PRELIM_DRM_XE_EUDEBUG_EVENT_SYNC_HOST)
 					igt_fail_on_f(true, "Unexpected sync-host event!\n");
 		}
 

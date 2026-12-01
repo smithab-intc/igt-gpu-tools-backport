@@ -388,8 +388,8 @@ exec_queue_create_fail(int fd, struct drm_xe_engine_class_instance *instance,
 
 	if (flags & EXEC_QUEUE_EUDEBUG) {
 		ext.base.name = DRM_XE_EXEC_QUEUE_EXTENSION_SET_PROPERTY,
-		ext.property = DRM_XE_EXEC_QUEUE_SET_PROPERTY_EUDEBUG,
-		ext.value = DRM_XE_EXEC_QUEUE_EUDEBUG_FLAG_ENABLE;
+		ext.property = PRELIM_DRM_XE_EXEC_QUEUE_SET_PROPERTY_EUDEBUG,
+		ext.value = PRELIM_DRM_XE_EXEC_QUEUE_EUDEBUG_FLAG_ENABLE;
 		ext_ptr = to_user_pointer(&ext);
 	}
 

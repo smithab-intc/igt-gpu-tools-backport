@@ -112,7 +112,7 @@ static void basic_vm_bind_client(struct xe_eudebug_client *c)
 	size_t range = 0x1000;
 
 	xe_eudebug_client_vm_bind_debug_data_add(c, vm, 0, addr, range,
-						 DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_MODULE_AREA,
+						 PRELIM_DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_MODULE_AREA,
 						 NULL, NULL, 0);
 
 	if (test_discovery) {
@@ -128,14 +128,14 @@ static void basic_vm_bind_client(struct xe_eudebug_client *c)
 static void vm_bind_add_debug_data(struct xe_eudebug_client *c, uint32_t vm,
 				   uint64_t addr, uint64_t range)
 {
-	struct drm_xe_vm_bind_op_ext_debug_data op_ext = { 0, };
+	struct prelim_drm_xe_vm_bind_op_ext_debug_data op_ext = { 0, };
 
-	op_ext.base.name = XE_VM_BIND_OP_EXTENSIONS_DEBUG_DATA;
+	op_ext.base.name = PRELIM_DRM_XE_VM_BIND_OP_EXTENSION_DEBUG_DATA;
 	op_ext.base.next_extension = 0;
 	op_ext.base.pad = 0;
 
-	op_ext.pseudopath = DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_MODULE_AREA;
-	op_ext.flags = DRM_XE_VM_BIND_DEBUG_DATA_FLAG_PSEUDO;
+	op_ext.pseudopath = PRELIM_DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_MODULE_AREA;
+	op_ext.flags = PRELIM_DRM_XE_VM_BIND_DEBUG_DATA_FLAG_PSEUDO;
 
 	op_ext.addr = addr;
 	op_ext.range = range;
@@ -143,7 +143,7 @@ static void vm_bind_add_debug_data(struct xe_eudebug_client *c, uint32_t vm,
 	op_ext.reserved = 0;
 
 	___xe_vm_bind(c->fd, vm, 0, 0, 0, 0, 0,
-		      DRM_XE_VM_BIND_OP_ADD_DEBUG_DATA, 0, NULL, 0, 0,
+		      PRELIM_DRM_XE_VM_BIND_OP_ADD_DEBUG_DATA, 0, NULL, 0, 0,
 		      0, 0, to_user_pointer(&op_ext));
 }
 
@@ -167,7 +167,7 @@ static void basic_vm_bind_vm_destroy_client(struct xe_eudebug_client *c)
 	} else {
 		vm = xe_eudebug_client_vm_create(c, XE_EUDEBUG_VM_FLAGS, 0);
 		xe_eudebug_client_vm_bind_debug_data_add(c, vm, 0, addr, range,
-							 DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_MODULE_AREA,
+							 PRELIM_DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_MODULE_AREA,
 							 NULL, NULL, 0);
 		xe_eudebug_client_vm_destroy(c, vm);
 	}
@@ -358,7 +358,7 @@ static struct bind_list *create_bind_list(int fd, uint32_t bo_placement,
 
 	for (i = 0; i < n; i++) {
 		struct drm_xe_vm_bind_op *om = &bl->bind_ops[i * 2], *od = &bl->bind_ops[i * 2 + 1];
-		struct drm_xe_vm_bind_op_ext_debug_data *op_ext;
+		struct prelim_drm_xe_vm_bind_op_ext_debug_data *op_ext;
 
 		if (is_userptr) {
 			om->userptr = (uintptr_t)bl->bo[i].userptr;
@@ -374,14 +374,14 @@ static struct bind_list *create_bind_list(int fd, uint32_t bo_placement,
 
 		/* debug data */
 		op_ext = calloc(1, sizeof(*op_ext));
-		op_ext->base.name = XE_VM_BIND_OP_EXTENSIONS_DEBUG_DATA;
-		op_ext->flags = DRM_XE_VM_BIND_DEBUG_DATA_FLAG_PSEUDO;
-		op_ext->pseudopath = DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_MODULE_AREA;
+		op_ext->base.name = PRELIM_DRM_XE_VM_BIND_OP_EXTENSION_DEBUG_DATA;
+		op_ext->flags = PRELIM_DRM_XE_VM_BIND_DEBUG_DATA_FLAG_PSEUDO;
+		op_ext->pseudopath = PRELIM_DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_MODULE_AREA;
 		op_ext->addr = om->addr;
 		op_ext->range = om->range;
 
 		od->extensions = to_user_pointer(op_ext);
-		od->op = DRM_XE_VM_BIND_OP_ADD_DEBUG_DATA;
+		od->op = PRELIM_DRM_XE_VM_BIND_OP_ADD_DEBUG_DATA;
 		/* annotates a range, maps nothing: pat_index ignored */
 		od->pat_index = 0;
 	}
@@ -413,7 +413,7 @@ static void bind_list_place(struct bind_list *bl, uint64_t addr)
 
 	for (i = 0; i < bl->n; i++) {
 		struct drm_xe_vm_bind_op *om = &bl->bind_ops[i * 2], *od = &bl->bind_ops[i * 2 + 1];
-		struct drm_xe_vm_bind_op_ext_debug_data *op_ext = from_user_pointer(od->extensions);
+		struct prelim_drm_xe_vm_bind_op_ext_debug_data *op_ext = from_user_pointer(od->extensions);
 
 		om->addr = addr;
 		op_ext->addr = addr;
@@ -455,7 +455,7 @@ static void free_bind_list(struct xe_eudebug_client *c, struct bind_list *bl)
 
 	for (i = 0; i < bl->n; i++) {
 		struct drm_xe_vm_bind_op *om = &bl->bind_ops[i * 2], *od = &bl->bind_ops[i * 2 + 1];
-		struct drm_xe_vm_bind_op_ext_debug_data *op_ext;
+		struct prelim_drm_xe_vm_bind_op_ext_debug_data *op_ext;
 		igt_debug("%d: checking 0x%llx (%lld)\n", i, om->addr, om->addr);
 
 		if (bl->byte_pattern)
@@ -465,7 +465,7 @@ static void free_bind_list(struct xe_eudebug_client *c, struct bind_list *bl)
 
 		om->op = DRM_XE_VM_BIND_OP_UNMAP;
 		om->obj = 0;
-		od->op = DRM_XE_VM_BIND_OP_REMOVE_DEBUG_DATA;
+		od->op = PRELIM_DRM_XE_VM_BIND_OP_REMOVE_DEBUG_DATA;
 
 		op_ext = from_user_pointer(od->extensions);
 		op_ext->offset = 0;
@@ -477,7 +477,7 @@ static void free_bind_list(struct xe_eudebug_client *c, struct bind_list *bl)
 
 	for (i = 0; i < bl->n; i++) {
 		struct drm_xe_vm_bind_op *om = &bl->bind_ops[i * 2], *od = &bl->bind_ops[i * 2 + 1];
-		struct drm_xe_vm_bind_op_ext_debug_data *op_ext;
+		struct prelim_drm_xe_vm_bind_op_ext_debug_data *op_ext;
 
 		if (om->op == DRM_XE_VM_BIND_OP_MAP_USERPTR)
 			free(bl->bo[i].userptr);
@@ -521,8 +521,8 @@ static void run_basic_client(struct xe_eudebug_client *c)
 		struct drm_xe_engine_class_instance *hwe;
 		struct drm_xe_ext_set_property eq_ext = {
 			.base.name = DRM_XE_EXEC_QUEUE_EXTENSION_SET_PROPERTY,
-			.property = DRM_XE_EXEC_QUEUE_SET_PROPERTY_EUDEBUG,
-			.value = DRM_XE_EXEC_QUEUE_EUDEBUG_FLAG_ENABLE,
+			.property = PRELIM_DRM_XE_EXEC_QUEUE_SET_PROPERTY_EUDEBUG,
+			.value = PRELIM_DRM_XE_EXEC_QUEUE_EUDEBUG_FLAG_ENABLE,
 		};
 		uint32_t vm;
 
@@ -553,22 +553,22 @@ static void run_basic_client(struct xe_eudebug_client *c)
 		basic_vm_bind_vm_destroy_client(c);
 }
 
-static int read_event(int debugfd, struct drm_xe_eudebug_event *event)
+static int read_event(int debugfd, struct prelim_drm_xe_eudebug_event *event)
 {
 	int ret;
 
-	ret = igt_ioctl(debugfd, DRM_XE_EUDEBUG_IOCTL_READ_EVENT, event);
+	ret = igt_ioctl(debugfd, PRELIM_DRM_XE_EUDEBUG_IOCTL_READ_EVENT, event);
 	if (ret < 0)
 		return -errno;
 
 	return ret;
 }
 
-static int __read_event(int debugfd, struct drm_xe_eudebug_event *event)
+static int __read_event(int debugfd, struct prelim_drm_xe_eudebug_event *event)
 {
 	int ret;
 
-	ret = ioctl(debugfd, DRM_XE_EUDEBUG_IOCTL_READ_EVENT, event);
+	ret = ioctl(debugfd, PRELIM_DRM_XE_EUDEBUG_IOCTL_READ_EVENT, event);
 	if (ret < 0)
 		return -errno;
 
@@ -592,11 +592,11 @@ static int poll_event(int fd, int timeout_ms)
 	return ret == 1 && (p.revents & POLLIN);
 }
 
-static int __debug_connect(int fd, int *debugfd, struct drm_xe_eudebug_connect *param)
+static int __debug_connect(int fd, int *debugfd, struct prelim_drm_xe_eudebug_connect *param)
 {
 	int ret = 0;
 
-	*debugfd = igt_ioctl(fd, DRM_IOCTL_XE_EUDEBUG_CONNECT, param);
+	*debugfd = igt_ioctl(fd, PRELIM_DRM_IOCTL_XE_EUDEBUG_CONNECT, param);
 
 	if (*debugfd < 0) {
 		ret = -errno;
@@ -625,7 +625,7 @@ static int __debug_connect(int fd, int *debugfd, struct drm_xe_eudebug_connect *
  */
 static void test_connect(int fd, unsigned int flags)
 {
-	struct drm_xe_eudebug_connect param = {};
+	struct prelim_drm_xe_eudebug_connect param = {};
 	int debugfd, ret, render_fd, target_fd;
 	pid_t *pid;
 
@@ -757,7 +757,7 @@ static void require_unrestricted_ptrace(void)
 
 static void test_connect_user(int fd)
 {
-	struct drm_xe_eudebug_connect param = {};
+	struct prelim_drm_xe_eudebug_connect param = {};
 	struct passwd *pwd, *pwd2;
 	const char *user1 = "lp";
 	const char *user2 = "mail";
@@ -902,7 +902,7 @@ static void test_connect_user(int fd)
  */
 static void test_close(int fd)
 {
-	struct drm_xe_eudebug_connect param = { 0,  };
+	struct prelim_drm_xe_eudebug_connect param = { 0,  };
 	int debug_fd1, debug_fd2;
 	int fd2, target_fd = -1;
 	pid_t *pid;
@@ -964,7 +964,7 @@ static void test_close(int fd)
 #define MAX_EVENT_SIZE (32 * 1024)
 static void test_read_event(int fd)
 {
-	struct drm_xe_eudebug_event *event;
+	struct prelim_drm_xe_eudebug_event *event;
 	struct xe_eudebug_debugger *d;
 	struct xe_eudebug_client *c;
 	struct pollfd p = { .events = POLLIN };
@@ -982,7 +982,7 @@ static void test_read_event(int fd)
 
 	/* Negative read event - no events to read */
 	event->len = MAX_EVENT_SIZE;
-	event->type = DRM_XE_EUDEBUG_EVENT_READ;
+	event->type = PRELIM_DRM_XE_EUDEBUG_EVENT_READ;
 	event->seqno = 0;
 	igt_assert_eq(read_event(d->fd, event), -ETIMEDOUT);
 
@@ -990,10 +990,10 @@ static void test_read_event(int fd)
 
 	/* Positive read event - vm create */
 	igt_assert_eq(poll_event(d->fd, 500), 1);
-	event->type = DRM_XE_EUDEBUG_EVENT_READ;
+	event->type = PRELIM_DRM_XE_EUDEBUG_EVENT_READ;
 	igt_assert_eq(read_event(d->fd, event), 0);
-	igt_assert_eq(event->type, DRM_XE_EUDEBUG_EVENT_VM);
-	igt_assert_eq(event->flags, DRM_XE_EUDEBUG_EVENT_CREATE);
+	igt_assert_eq(event->type, PRELIM_DRM_XE_EUDEBUG_EVENT_VM);
+	igt_assert_eq(event->flags, PRELIM_DRM_XE_EUDEBUG_EVENT_CREATE);
 
 	/*
 	 * Only Open & Close events are in this test.
@@ -1007,10 +1007,10 @@ static void test_read_event(int fd)
 
 	/* Negative read event - bad event type */
 	event->len = MAX_EVENT_SIZE;
-	event->type = DRM_XE_EUDEBUG_EVENT_NONE;
+	event->type = PRELIM_DRM_XE_EUDEBUG_EVENT_NONE;
 	igt_assert_eq(read_event(d->fd, event), -EINVAL);
 
-	event->type = DRM_XE_EUDEBUG_EVENT_READ;
+	event->type = PRELIM_DRM_XE_EUDEBUG_EVENT_READ;
 
 	/* Negative read event - bad event len */
 	event->len = 0;
@@ -1046,8 +1046,8 @@ static void test_read_event(int fd)
 	/* Positive read event - vm destroy */
 	event->seqno = 0;
 	igt_assert_eq(read_event(d->fd, event), 0);
-	igt_assert_eq(event->type, DRM_XE_EUDEBUG_EVENT_VM);
-	igt_assert_eq(event->flags, DRM_XE_EUDEBUG_EVENT_DESTROY);
+	igt_assert_eq(event->type, PRELIM_DRM_XE_EUDEBUG_EVENT_VM);
+	igt_assert_eq(event->flags, PRELIM_DRM_XE_EUDEBUG_EVENT_DESTROY);
 
 	fcntl(d->fd, F_SETFL, fcntl(d->fd, F_GETFL) | O_NONBLOCK);
 	igt_assert(fcntl(d->fd, F_GETFL) & O_NONBLOCK);
@@ -1057,7 +1057,7 @@ static void test_read_event(int fd)
 	event->len = MAX_EVENT_SIZE;
 	event->flags = 0;
 	event->seqno = 0;
-	event->type = DRM_XE_EUDEBUG_EVENT_READ;
+	event->type = PRELIM_DRM_XE_EUDEBUG_EVENT_READ;
 	igt_assert_eq(__read_event(d->fd, event), -EAGAIN);
 
 	xe_eudebug_client_stop(c);
@@ -1231,8 +1231,8 @@ static void run_discovery_client(struct xe_eudebug_client *c)
 								  XE_EUDEBUG_VM_FLAGS, 0);
 			struct drm_xe_ext_set_property eq_ext = {
 				.base.name = DRM_XE_EXEC_QUEUE_EXTENSION_SET_PROPERTY,
-				.property = DRM_XE_EXEC_QUEUE_SET_PROPERTY_EUDEBUG,
-				.value = DRM_XE_EXEC_QUEUE_EUDEBUG_FLAG_ENABLE,
+				.property = PRELIM_DRM_XE_EXEC_QUEUE_SET_PROPERTY_EUDEBUG,
+				.value = PRELIM_DRM_XE_EXEC_QUEUE_EUDEBUG_FLAG_ENABLE,
 			};
 			struct drm_xe_exec_queue_create create = {
 				.width = 1,
@@ -1287,17 +1287,17 @@ static int discovery_check_balance(struct xe_eudebug_debugger *d)
 		uint16_t type;
 		uint64_t handle;
 	} live[DISCOVERY_CLIENT_EVENTS];
-	struct drm_xe_eudebug_event *e = NULL;
+	struct prelim_drm_xe_eudebug_event *e = NULL;
 	int n = 0;
 
 	xe_eudebug_for_each_event(e, d->log) {
 		uint64_t handle;
 		int i;
 
-		if (e->type == DRM_XE_EUDEBUG_EVENT_VM)
-			handle = ((struct drm_xe_eudebug_event_vm *)e)->vm_handle;
-		else if (e->type == DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE)
-			handle = ((struct drm_xe_eudebug_event_exec_queue *)e)->exec_queue_handle;
+		if (e->type == PRELIM_DRM_XE_EUDEBUG_EVENT_VM)
+			handle = ((struct prelim_drm_xe_eudebug_event_vm *)e)->vm_handle;
+		else if (e->type == PRELIM_DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE)
+			handle = ((struct prelim_drm_xe_eudebug_event_exec_queue *)e)->exec_queue_handle;
 		else
 			continue;
 
@@ -1305,14 +1305,14 @@ static int discovery_check_balance(struct xe_eudebug_debugger *d)
 			if (live[i].type == e->type && live[i].handle == handle)
 				break;
 
-		if (e->flags & DRM_XE_EUDEBUG_EVENT_CREATE) {
+		if (e->flags & PRELIM_DRM_XE_EUDEBUG_EVENT_CREATE) {
 			xe_eudebug_assert_f(d, i == n, "seqno %llu: type %u handle %" PRIu64
 					    " created twice\n", e->seqno, e->type, handle);
 			igt_assert_lt(n, DISCOVERY_CLIENT_EVENTS);
 			live[n].type = e->type;
 			live[n].handle = handle;
 			n++;
-		} else if (e->flags & DRM_XE_EUDEBUG_EVENT_DESTROY) {
+		} else if (e->flags & PRELIM_DRM_XE_EUDEBUG_EVENT_DESTROY) {
 			xe_eudebug_assert_f(d, i < n, "seqno %llu: type %u handle %" PRIu64
 					    " destroyed without create\n", e->seqno, e->type, handle);
 			live[i] = live[--n];
@@ -1510,7 +1510,7 @@ static void test_client_with_trigger(int fd, uint64_t flags, int count,
 			xe_eudebug_debugger_add_trigger(s[i]->debugger, type, trigger_fn);
 
 	for (i = 0; i < count; i++)
-		xe_eudebug_debugger_add_trigger(s[i]->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+		xe_eudebug_debugger_add_trigger(s[i]->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
 						xe_eudebug_ack_ufence_trigger);
 
 	for (i = 0; i < count; i++)
@@ -1811,7 +1811,7 @@ static void debugger_test_vma(struct xe_eudebug_debugger *d,
 			      uint64_t va_start,
 			      uint64_t va_length)
 {
-	struct drm_xe_eudebug_vm_open vo = { 0, };
+	struct prelim_drm_xe_eudebug_vm_open vo = { 0, };
 	uint64_t *v1, *v2;
 	uint64_t items = va_length / sizeof(uint64_t);
 	uint64_t offset, j;
@@ -1825,7 +1825,7 @@ static void debugger_test_vma(struct xe_eudebug_debugger *d,
 
 	vo.vm_handle = vm_handle;
 
-	fd = igt_ioctl(d->fd, DRM_XE_EUDEBUG_IOCTL_VM_OPEN, &vo);
+	fd = igt_ioctl(d->fd, PRELIM_DRM_XE_EUDEBUG_IOCTL_VM_OPEN, &vo);
 	igt_assert_lte(0, fd);
 
 	vm_access_timed(r, VM_ACCESS_READ, va_length,
@@ -1904,19 +1904,19 @@ static void debugger_test_vma(struct xe_eudebug_debugger *d,
 }
 
 static void vm_trigger(struct xe_eudebug_debugger *d,
-		       struct drm_xe_eudebug_event *e)
+		       struct prelim_drm_xe_eudebug_event *e)
 {
-	struct drm_xe_eudebug_event_vm_bind_op_debug_data *eo = (void *)e;
+	struct prelim_drm_xe_eudebug_event_vm_bind_op_debug_data *eo = (void *)e;
 
-	if (e->flags & DRM_XE_EUDEBUG_EVENT_CREATE) {
-		struct drm_xe_eudebug_event_vm_bind *eb;
+	if (e->flags & PRELIM_DRM_XE_EUDEBUG_EVENT_CREATE) {
+		struct prelim_drm_xe_eudebug_event_vm_bind *eb;
 
 		igt_debug("vm bind op event received with ref %lld, addr 0x%llx, range 0x%llx\n",
 			  eo->vm_bind_ref_seqno,
 			  eo->addr,
 			  eo->range);
 
-		eb = (struct drm_xe_eudebug_event_vm_bind *)
+		eb = (struct prelim_drm_xe_eudebug_event_vm_bind *)
 			xe_eudebug_event_log_find_seqno(d->log, eo->vm_bind_ref_seqno);
 		igt_assert(eb);
 
@@ -1963,7 +1963,7 @@ static void test_vm_access(int fd, uint64_t flags, int num_clients)
 
 		test_client_with_trigger(fd, flags, num_clients,
 					 vm_access_client,
-					 DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
+					 PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
 					 vm_trigger, hwe,
 					 false,
 					 XE_EUDEBUG_FILTER_EVENT_VM_BIND_OP_DEBUG_DATA |
@@ -1978,7 +1978,7 @@ static void debugger_test_vma_parameters(struct xe_eudebug_debugger *d,
 					 uint64_t va_start,
 					 uint64_t va_length)
 {
-	struct drm_xe_eudebug_vm_open vo = { 0, };
+	struct prelim_drm_xe_eudebug_vm_open vo = { 0, };
 	uint64_t *v;
 	uint64_t items = va_length / sizeof(uint64_t);
 	int fd;
@@ -1989,12 +1989,12 @@ static void debugger_test_vma_parameters(struct xe_eudebug_debugger *d,
 
 	/* Negative VM open - bad vm handle */
 	vo.vm_handle = vm_handle + 123;
-	fd = igt_ioctl(d->fd, DRM_XE_EUDEBUG_IOCTL_VM_OPEN, &vo);
+	fd = igt_ioctl(d->fd, PRELIM_DRM_XE_EUDEBUG_IOCTL_VM_OPEN, &vo);
 	igt_assert_lt(fd, 0);
 
 	/* Positive VM open */
 	vo.vm_handle = vm_handle;
-	fd = igt_ioctl(d->fd, DRM_XE_EUDEBUG_IOCTL_VM_OPEN, &vo);
+	fd = igt_ioctl(d->fd, PRELIM_DRM_XE_EUDEBUG_IOCTL_VM_OPEN, &vo);
 	igt_assert_lte(0, fd);
 
 	/* Negative pread - bad fd */
@@ -2065,19 +2065,19 @@ static void debugger_test_vma_parameters(struct xe_eudebug_debugger *d,
 }
 
 static void vm_trigger_access_parameters(struct xe_eudebug_debugger *d,
-					 struct drm_xe_eudebug_event *e)
+					 struct prelim_drm_xe_eudebug_event *e)
 {
-	struct drm_xe_eudebug_event_vm_bind_op_debug_data *eo = (void *)e;
+	struct prelim_drm_xe_eudebug_event_vm_bind_op_debug_data *eo = (void *)e;
 
-	if (e->flags & DRM_XE_EUDEBUG_EVENT_CREATE) {
-		struct drm_xe_eudebug_event_vm_bind *eb;
+	if (e->flags & PRELIM_DRM_XE_EUDEBUG_EVENT_CREATE) {
+		struct prelim_drm_xe_eudebug_event_vm_bind *eb;
 
 		igt_debug("vm bind op event received with ref %lld, addr 0x%llx, range 0x%llx\n",
 			  eo->vm_bind_ref_seqno,
 			  eo->addr,
 			  eo->range);
 
-		eb = (struct drm_xe_eudebug_event_vm_bind *)
+		eb = (struct prelim_drm_xe_eudebug_event_vm_bind *)
 			xe_eudebug_event_log_find_seqno(d->log, eo->vm_bind_ref_seqno);
 		igt_assert(eb);
 
@@ -2119,7 +2119,7 @@ static void test_vm_access_parameters(int fd, uint64_t flags, int num_clients)
 	xe_eudebug_for_each_engine(fd, hwe)
 		test_client_with_trigger(fd, flags, num_clients,
 					 vm_access_client,
-					 DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
+					 PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
 					 vm_trigger_access_parameters, hwe,
 					 false,
 					 XE_EUDEBUG_FILTER_EVENT_VM_BIND_OP_DEBUG_DATA |
@@ -2415,7 +2415,7 @@ static void debugger_test_vma_alignment(struct xe_eudebug_debugger *d,
 					uint64_t va_start,
 					uint64_t va_length)
 {
-	struct drm_xe_eudebug_vm_open vo = { .vm_handle = vm_handle, };
+	struct prelim_drm_xe_eudebug_vm_open vo = { .vm_handle = vm_handle, };
 	const bool pair = va_length == VM_ACCESS_ALIGN_PAIR_SIZE;
 	struct vm_access_align a = {};
 	unsigned int s, l, c;
@@ -2440,7 +2440,7 @@ static void debugger_test_vma_alignment(struct xe_eudebug_debugger *d,
 	a.gen = calloc(DIV_ROUND_UP(va_length, 8), 1);
 	igt_assert(a.gen);
 
-	a.fd = igt_ioctl(d->fd, DRM_XE_EUDEBUG_IOCTL_VM_OPEN, &vo);
+	a.fd = igt_ioctl(d->fd, PRELIM_DRM_XE_EUDEBUG_IOCTL_VM_OPEN, &vo);
 	igt_assert_lte(0, a.fd);
 
 	r = pread(a.fd, a.rbuf, va_length, va_start);
@@ -2502,19 +2502,19 @@ static void debugger_test_vma_alignment(struct xe_eudebug_debugger *d,
 }
 
 static void vm_trigger_access_alignment(struct xe_eudebug_debugger *d,
-					struct drm_xe_eudebug_event *e)
+					struct prelim_drm_xe_eudebug_event *e)
 {
-	struct drm_xe_eudebug_event_vm_bind_op_debug_data *eo = (void *)e;
+	struct prelim_drm_xe_eudebug_event_vm_bind_op_debug_data *eo = (void *)e;
 
-	if (e->flags & DRM_XE_EUDEBUG_EVENT_CREATE) {
-		struct drm_xe_eudebug_event_vm_bind *eb;
+	if (e->flags & PRELIM_DRM_XE_EUDEBUG_EVENT_CREATE) {
+		struct prelim_drm_xe_eudebug_event_vm_bind *eb;
 
 		igt_debug("vm bind op event received with ref %lld, addr 0x%llx, range 0x%llx\n",
 			  eo->vm_bind_ref_seqno,
 			  eo->addr,
 			  eo->range);
 
-		eb = (struct drm_xe_eudebug_event_vm_bind *)
+		eb = (struct prelim_drm_xe_eudebug_event_vm_bind *)
 			xe_eudebug_event_log_find_seqno(d->log, eo->vm_bind_ref_seqno);
 		igt_assert(eb);
 
@@ -2618,7 +2618,7 @@ static void test_vm_access_alignment(int fd, unsigned int flags)
 	xe_eudebug_for_each_engine(fd, hwe)
 		test_client_with_trigger(fd, flags, 1,
 					 vm_access_alignment_client,
-					 DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
+					 PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
 					 vm_trigger_access_alignment, hwe,
 					 false,
 					 XE_EUDEBUG_FILTER_EVENT_VM_BIND_OP_DEBUG_DATA |
@@ -2798,7 +2798,7 @@ static void basic_ufence_client(struct xe_eudebug_client *c)
 		struct ufence_bind *b = &binds[i];
 
 		xe_eudebug_client_vm_bind_map_with_debug_data(c, vm, b->addr, b->range, bo, 0, NULL,
-							      DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_MODULE_AREA,
+							      PRELIM_DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_MODULE_AREA,
 							      0, &b->f, 1);
 	}
 
@@ -2821,11 +2821,11 @@ static void basic_ufence_client(struct xe_eudebug_client *c)
 #define DEBUG_DATA_COUNT 4
 /* The op event is as long as the path it carries, so keep room for one */
 #define DEBUG_DATA_EVENT_MAX \
-	(sizeof(struct drm_xe_eudebug_event_vm_bind_op_debug_data) + PATH_MAX)
+	(sizeof(struct prelim_drm_xe_eudebug_event_vm_bind_op_debug_data) + PATH_MAX)
 struct ufence_priv {
-	struct drm_xe_eudebug_event_vm_bind_ufence ufence_events[UFENCE_EVENT_COUNT_MAX];
+	struct prelim_drm_xe_eudebug_event_vm_bind_ufence ufence_events[UFENCE_EVENT_COUNT_MAX];
 	union {
-		struct drm_xe_eudebug_event_vm_bind_op_debug_data ev;
+		struct prelim_drm_xe_eudebug_event_vm_bind_op_debug_data ev;
 		uint8_t raw[DEBUG_DATA_EVENT_MAX];
 	} debug_data_events[DEBUG_DATA_COUNT];
 	uint64_t ufence_event_seqno[UFENCE_EVENT_COUNT_MAX];
@@ -2870,15 +2870,15 @@ static void ack_fences(struct xe_eudebug_debugger *d)
 }
 
 static void basic_ufence_trigger(struct xe_eudebug_debugger *d,
-				 struct drm_xe_eudebug_event *e)
+				 struct prelim_drm_xe_eudebug_event *e)
 {
-	struct drm_xe_eudebug_event_vm_bind_ufence *ef = (void *)e;
+	struct prelim_drm_xe_eudebug_event_vm_bind_ufence *ef = (void *)e;
 	struct xe_eudebug_private_data *data = d->data;
 	struct ufence_priv *priv = data->uf_priv;
 
-	if (e->flags & DRM_XE_EUDEBUG_EVENT_CREATE) {
+	if (e->flags & PRELIM_DRM_XE_EUDEBUG_EVENT_CREATE) {
 		char event_str[XE_EUDEBUG_EVENT_STRING_MAX_LEN];
-		struct drm_xe_eudebug_event_vm_bind *eb;
+		struct prelim_drm_xe_eudebug_event_vm_bind *eb;
 
 		xe_eudebug_event_to_str(e, event_str, XE_EUDEBUG_EVENT_STRING_MAX_LEN);
 		igt_debug("ufence event received: %s\n", event_str);
@@ -2889,11 +2889,11 @@ static void basic_ufence_trigger(struct xe_eudebug_debugger *d,
 
 		memcpy(&priv->ufence_events[priv->ufence_event_count++], ef, sizeof(*ef));
 
-		eb = (struct drm_xe_eudebug_event_vm_bind *)
+		eb = (struct prelim_drm_xe_eudebug_event_vm_bind *)
 			xe_eudebug_event_log_find_seqno(d->log, ef->vm_bind_ref_seqno);
 		xe_eudebug_assert_f(d, eb, "vm bind event with seqno (%lld) not found\n",
 				    ef->vm_bind_ref_seqno);
-		xe_eudebug_assert_f(d, eb->flags & DRM_XE_EUDEBUG_EVENT_VM_BIND_FLAG_UFENCE,
+		xe_eudebug_assert_f(d, eb->flags & PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_FLAG_UFENCE,
 				    "vm bind event does not have ufence: %s\n", event_str);
 	}
 }
@@ -3015,7 +3015,7 @@ static void test_basic_ufence(int fd, uint64_t flags)
 	d = s->debugger;
 
 	xe_eudebug_debugger_add_trigger(d,
-					DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+					PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
 					basic_ufence_trigger);
 
 	xe_eudebug_session_run(s);
@@ -3094,8 +3094,8 @@ static void *vm_bind_clear_thread(void *data)
 	igt_until_timeout(5) {
 		struct drm_xe_ext_set_property eq_ext = {
 			.base.name = DRM_XE_EXEC_QUEUE_EXTENSION_SET_PROPERTY,
-			.property = DRM_XE_EXEC_QUEUE_SET_PROPERTY_EUDEBUG,
-			.value = DRM_XE_EXEC_QUEUE_EUDEBUG_FLAG_ENABLE,
+			.property = PRELIM_DRM_XE_EXEC_QUEUE_SET_PROPERTY_EUDEBUG,
+			.value = PRELIM_DRM_XE_EXEC_QUEUE_EUDEBUG_FLAG_ENABLE,
 		};
 		struct drm_xe_exec_queue_create eq_create = { 0 };
 		uint32_t clean_bo = 0;
@@ -3136,7 +3136,7 @@ static void *vm_bind_clear_thread(void *data)
 		memset(fence_data, 0, sizeof(*fence_data));
 		xe_eudebug_client_vm_bind_map_with_debug_data(c, vm, clean_offset, bo_size,
 							      clean_bo, 0, NULL,
-							      DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_MODULE_AREA,
+							      PRELIM_DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_MODULE_AREA,
 							      0, &uf_sync, 1);
 		xe_wait_ufence(c->fd, fence_data, uf_sync.timeline_value, 0,
 			       XE_EUDEBUG_DEFAULT_TIMEOUT_SEC * NSEC_PER_SEC);
@@ -3147,7 +3147,7 @@ static void *vm_bind_clear_thread(void *data)
 		memset(fence_data, 0, sizeof(*fence_data));
 		xe_eudebug_client_vm_bind_map_with_debug_data(c, vm, batch_offset, bo_size,
 							      batch_bo, 0, NULL,
-							      DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_MODULE_AREA,
+							      PRELIM_DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_MODULE_AREA,
 							      0, &uf_sync, 1);
 		xe_wait_ufence(c->fd, fence_data, uf_sync.timeline_value, 0,
 			       XE_EUDEBUG_DEFAULT_TIMEOUT_SEC * NSEC_PER_SEC);
@@ -3255,13 +3255,13 @@ static void vm_bind_clear_client(struct xe_eudebug_client *c)
 }
 
 static void vm_bind_clear_test_trigger(struct xe_eudebug_debugger *d,
-				       struct drm_xe_eudebug_event *e)
+				       struct prelim_drm_xe_eudebug_event *e)
 {
-	struct drm_xe_eudebug_event_vm_bind_op_debug_data *eo = (void *)e;
+	struct prelim_drm_xe_eudebug_event_vm_bind_op_debug_data *eo = (void *)e;
 	struct xe_eudebug_private_data *data = d->data;
 	struct vm_bind_clear_priv *priv = data->vm_bind_priv;
 
-	if (e->flags & DRM_XE_EUDEBUG_EVENT_CREATE) {
+	if (e->flags & PRELIM_DRM_XE_EUDEBUG_EVENT_CREATE) {
 		igt_debug("vm bind op event received with ref %lld, addr 0x%llx, range 0x%llx\n",
 			  eo->vm_bind_ref_seqno, eo->addr, eo->range);
 
@@ -3274,18 +3274,18 @@ static void vm_bind_clear_test_trigger(struct xe_eudebug_debugger *d,
 		 * validates correctness after first GPU access.
 		 */
 		if (!priv->faultable && (random() & 1)) {
-			struct drm_xe_eudebug_vm_open vo = { 0, };
-			struct drm_xe_eudebug_event_vm_bind *eb;
+			struct prelim_drm_xe_eudebug_vm_open vo = { 0, };
+			struct prelim_drm_xe_eudebug_event_vm_bind *eb;
 			uint32_t v = 0xc1c1c1c1;
 			int fd, delta, r;
 
-			eb = (struct drm_xe_eudebug_event_vm_bind *)
+			eb = (struct prelim_drm_xe_eudebug_event_vm_bind *)
 				xe_eudebug_event_log_find_seqno(d->log, eo->vm_bind_ref_seqno);
 			igt_assert(eb);
 
 			vo.vm_handle = eb->vm_handle;
 
-			fd = igt_ioctl(d->fd, DRM_XE_EUDEBUG_IOCTL_VM_OPEN, &vo);
+			fd = igt_ioctl(d->fd, PRELIM_DRM_XE_EUDEBUG_IOCTL_VM_OPEN, &vo);
 			igt_assert_lte(0, fd);
 
 			delta = (random() % eo->range) & -4;
@@ -3298,14 +3298,14 @@ static void vm_bind_clear_test_trigger(struct xe_eudebug_debugger *d,
 		priv->bind_count++;
 	}
 
-	if (e->flags & DRM_XE_EUDEBUG_EVENT_DESTROY)
+	if (e->flags & PRELIM_DRM_XE_EUDEBUG_EVENT_DESTROY)
 		priv->unbind_count++;
 }
 
 static void vm_bind_clear_ack_trigger(struct xe_eudebug_debugger *d,
-				      struct drm_xe_eudebug_event *e)
+				      struct prelim_drm_xe_eudebug_event *e)
 {
-	struct drm_xe_eudebug_event_vm_bind_ufence *ef = (void *)e;
+	struct prelim_drm_xe_eudebug_event_vm_bind_ufence *ef = (void *)e;
 
 	xe_eudebug_ack_ufence(d->fd, ef);
 }
@@ -3336,9 +3336,9 @@ static void test_vm_bind_clear(int fd, uint64_t flags)
 	s = xe_eudebug_session_create(fd, vm_bind_clear_client, NULL, data);
 
 	xe_eudebug_debugger_add_trigger(s->debugger,
-					DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
+					PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
 					vm_bind_clear_test_trigger);
-	xe_eudebug_debugger_add_trigger(s->debugger, DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+	xe_eudebug_debugger_add_trigger(s->debugger, PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
 					vm_bind_clear_ack_trigger);
 
 	/* Not xe_eudebug_session_run(), printing the near full logs takes long */
@@ -3401,7 +3401,7 @@ static void vma_ufence_client(struct xe_eudebug_client *c)
 		struct ufence_bind *b = &binds[i];
 
 		xe_eudebug_client_vm_bind_map_with_debug_data(c, vm, b->addr, b->range, bo[i], 0, NULL,
-							      DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_MODULE_AREA,
+							      PRELIM_DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_MODULE_AREA,
 							      0, &b->f, 1);
 	}
 
@@ -3431,7 +3431,7 @@ static void debugger_test_vma_ufence(struct xe_eudebug_debugger *d,
 				     uint64_t va_start,
 				     uint64_t va_length)
 {
-	struct drm_xe_eudebug_vm_open vo = { 0, };
+	struct prelim_drm_xe_eudebug_vm_open vo = { 0, };
 	uint32_t *v1, *v2;
 	uint32_t items = va_length / sizeof(uint32_t);
 	int fd;
@@ -3444,7 +3444,7 @@ static void debugger_test_vma_ufence(struct xe_eudebug_debugger *d,
 
 	vo.vm_handle = vm_handle;
 
-	fd = igt_ioctl(d->fd, DRM_XE_EUDEBUG_IOCTL_VM_OPEN, &vo);
+	fd = igt_ioctl(d->fd, PRELIM_DRM_XE_EUDEBUG_IOCTL_VM_OPEN, &vo);
 	igt_assert_lte(0, fd);
 
 	r = pread(fd, v1, va_length, va_start);
@@ -3473,15 +3473,15 @@ static void debugger_test_vma_ufence(struct xe_eudebug_debugger *d,
 }
 
 static void vma_ufence_op_trigger(struct xe_eudebug_debugger *d,
-				  struct drm_xe_eudebug_event *e)
+				  struct prelim_drm_xe_eudebug_event *e)
 {
-	struct drm_xe_eudebug_event_vm_bind_op_debug_data *eo = (void *)e;
+	struct prelim_drm_xe_eudebug_event_vm_bind_op_debug_data *eo = (void *)e;
 	struct xe_eudebug_private_data *data = d->data;
 	struct ufence_priv *priv = data->uf_priv;
 
-	if (e->flags & DRM_XE_EUDEBUG_EVENT_CREATE) {
+	if (e->flags & PRELIM_DRM_XE_EUDEBUG_EVENT_CREATE) {
 		char event_str[XE_EUDEBUG_EVENT_STRING_MAX_LEN];
-		struct drm_xe_eudebug_event_vm_bind *eb;
+		struct prelim_drm_xe_eudebug_event_vm_bind *eb;
 		unsigned int op_count = priv->vm_bind_op_count++;
 
 		xe_eudebug_event_to_str(e, event_str, XE_EUDEBUG_EVENT_STRING_MAX_LEN);
@@ -3492,12 +3492,12 @@ static void vma_ufence_op_trigger(struct xe_eudebug_debugger *d,
 			  op_count);
 		igt_debug("vm bind op event received: %s\n", event_str);
 		xe_eudebug_assert(d, eo->vm_bind_ref_seqno);
-		eb = (struct drm_xe_eudebug_event_vm_bind *)
+		eb = (struct prelim_drm_xe_eudebug_event_vm_bind *)
 			xe_eudebug_event_log_find_seqno(d->log, eo->vm_bind_ref_seqno);
 
 		xe_eudebug_assert_f(d, eb, "vm bind event with seqno (%lld) not found\n",
 				    eo->vm_bind_ref_seqno);
-		xe_eudebug_assert_f(d, eb->flags & DRM_XE_EUDEBUG_EVENT_VM_BIND_FLAG_UFENCE,
+		xe_eudebug_assert_f(d, eb->flags & PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_FLAG_UFENCE,
 				    "vm bind event does not have ufence: %s\n", event_str);
 
 		priv->ufence_event_seqno[op_count] = eo->vm_bind_ref_seqno;
@@ -3507,16 +3507,16 @@ static void vma_ufence_op_trigger(struct xe_eudebug_debugger *d,
 }
 
 static void vma_ufence_trigger(struct xe_eudebug_debugger *d,
-			       struct drm_xe_eudebug_event *e)
+			       struct prelim_drm_xe_eudebug_event *e)
 {
-	struct drm_xe_eudebug_event_vm_bind_ufence *ef = (void *)e;
+	struct prelim_drm_xe_eudebug_event_vm_bind_ufence *ef = (void *)e;
 	struct xe_eudebug_private_data *data = d->data;
 	struct ufence_priv *priv = data->uf_priv;
 	unsigned int ufence_count = priv->ufence_event_count;
 
-	if (e->flags & DRM_XE_EUDEBUG_EVENT_CREATE) {
+	if (e->flags & PRELIM_DRM_XE_EUDEBUG_EVENT_CREATE) {
 		char event_str[XE_EUDEBUG_EVENT_STRING_MAX_LEN];
-		struct drm_xe_eudebug_event_vm_bind *eb;
+		struct prelim_drm_xe_eudebug_event_vm_bind *eb;
 		uint64_t addr = priv->ufence_event_vm_addr_start[ufence_count];
 		uint64_t range = priv->ufence_event_vm_addr_range[ufence_count];
 
@@ -3529,11 +3529,11 @@ static void vma_ufence_trigger(struct xe_eudebug_debugger *d,
 
 		memcpy(&priv->ufence_events[priv->ufence_event_count++], ef, sizeof(*ef));
 
-		eb = (struct drm_xe_eudebug_event_vm_bind *)
+		eb = (struct prelim_drm_xe_eudebug_event_vm_bind *)
 			xe_eudebug_event_log_find_seqno(d->log, ef->vm_bind_ref_seqno);
 		xe_eudebug_assert_f(d, eb, "vm bind event with seqno (%lld) not found\n",
 				    ef->vm_bind_ref_seqno);
-		xe_eudebug_assert_f(d, eb->flags & DRM_XE_EUDEBUG_EVENT_VM_BIND_FLAG_UFENCE,
+		xe_eudebug_assert_f(d, eb->flags & PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_FLAG_UFENCE,
 				    "vm bind event does not have ufence: %s\n", event_str);
 		igt_debug("vm bind ufence event received with ref %lld, addr 0x%" PRIu64 ", range 0x%" PRIu64 "\n",
 			  ef->vm_bind_ref_seqno,
@@ -3572,10 +3572,10 @@ static void test_vma_ufence(int fd, uint64_t flags)
 	s = xe_eudebug_session_create(fd, vma_ufence_client, NULL, data);
 
 	xe_eudebug_debugger_add_trigger(s->debugger,
-					DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
+					PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
 					vma_ufence_op_trigger);
 	xe_eudebug_debugger_add_trigger(s->debugger,
-					DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+					PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
 					vma_ufence_trigger);
 
 	xe_eudebug_session_run(s);
@@ -3681,28 +3681,28 @@ static void debug_data_ufence_client(struct xe_eudebug_client *c)
 	xe_eudebug_client_vm_destroy(c, vm);
 }
 
-static int debug_data_event_idx(struct drm_xe_eudebug_event_vm_bind_op_debug_data *event)
+static int debug_data_event_idx(struct prelim_drm_xe_eudebug_event_vm_bind_op_debug_data *event)
 {
-	if (!(event->flags & DRM_XE_VM_BIND_DEBUG_DATA_FLAG_PSEUDO))
+	if (!(event->flags & PRELIM_DRM_XE_VM_BIND_DEBUG_DATA_FLAG_PSEUDO))
 		return 0;
-	else if (event->pseudopath == DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_MODULE_AREA)
+	else if (event->pseudopath == PRELIM_DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_MODULE_AREA)
 		return 1;
-	else if (event->pseudopath == DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_SBA_AREA)
+	else if (event->pseudopath == PRELIM_DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_SBA_AREA)
 		return 2;
 	else
 		return 3;
 }
 
 static void debug_data_op_trigger(struct xe_eudebug_debugger *d,
-				  struct drm_xe_eudebug_event *e)
+				  struct prelim_drm_xe_eudebug_event *e)
 {
-	struct drm_xe_eudebug_event_vm_bind_op_debug_data *eo = (void *)e;
+	struct prelim_drm_xe_eudebug_event_vm_bind_op_debug_data *eo = (void *)e;
 	struct xe_eudebug_private_data *data = d->data;
 	struct ufence_priv *priv = data->uf_priv;
 
-	if (e->flags & DRM_XE_EUDEBUG_EVENT_CREATE) {
+	if (e->flags & PRELIM_DRM_XE_EUDEBUG_EVENT_CREATE) {
 		char event_str[XE_EUDEBUG_EVENT_STRING_MAX_LEN];
-		struct drm_xe_eudebug_event_vm_bind *eb;
+		struct prelim_drm_xe_eudebug_event_vm_bind *eb;
 		unsigned int op_count = priv->vm_bind_op_count++;
 		int idx = debug_data_event_idx(eo);
 
@@ -3714,12 +3714,12 @@ static void debug_data_op_trigger(struct xe_eudebug_debugger *d,
 			  op_count);
 		igt_debug("vm bind op event received: %s\n", event_str);
 		xe_eudebug_assert(d, eo->vm_bind_ref_seqno);
-		eb = (struct drm_xe_eudebug_event_vm_bind *)
+		eb = (struct prelim_drm_xe_eudebug_event_vm_bind *)
 			xe_eudebug_event_log_find_seqno(d->log, eo->vm_bind_ref_seqno);
 
 		xe_eudebug_assert_f(d, eb, "vm bind event with seqno (%lld) not found\n",
 				    eo->vm_bind_ref_seqno);
-		xe_eudebug_assert_f(d, eb->flags & DRM_XE_EUDEBUG_EVENT_VM_BIND_FLAG_UFENCE,
+		xe_eudebug_assert_f(d, eb->flags & PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_FLAG_UFENCE,
 				    "vm bind event does not have ufence: %s\n", event_str);
 
 		xe_eudebug_assert_f(d, e->len <= DEBUG_DATA_EVENT_MAX,
@@ -3730,7 +3730,7 @@ static void debug_data_op_trigger(struct xe_eudebug_debugger *d,
 }
 
 static void check_debug_data(struct xe_eudebug_debugger *d,
-			     struct drm_xe_eudebug_event_vm_bind_op_debug_data *eo)
+			     struct prelim_drm_xe_eudebug_event_vm_bind_op_debug_data *eo)
 {
 	uint8_t *debug_data_content;
 	size_t read;
@@ -3741,7 +3741,7 @@ static void check_debug_data(struct xe_eudebug_debugger *d,
 	igt_assert_eq(eo->addr, BINDS_WITH_UFENCE_BASE_ADDR + debug_data_event_idx(eo) * eo->range);
 	igt_assert_eq(eo->reserved, 0);
 
-	if (eo->flags & DRM_XE_VM_BIND_DEBUG_DATA_FLAG_PSEUDO) {
+	if (eo->flags & PRELIM_DRM_XE_VM_BIND_DEBUG_DATA_FLAG_PSEUDO) {
 		igt_assert_eq(eo->offset, 0);
 		return;
 	}
@@ -3761,14 +3761,14 @@ static void check_debug_data(struct xe_eudebug_debugger *d,
 }
 
 static void debug_data_ufence_trigger(struct xe_eudebug_debugger *d,
-				      struct drm_xe_eudebug_event *e)
+				      struct prelim_drm_xe_eudebug_event *e)
 {
-	struct drm_xe_eudebug_event_vm_bind_ufence *ef = (void *)e;
-	struct drm_xe_eudebug_event_vm_bind_op_debug_data *eo;
+	struct prelim_drm_xe_eudebug_event_vm_bind_ufence *ef = (void *)e;
+	struct prelim_drm_xe_eudebug_event_vm_bind_op_debug_data *eo;
 	struct xe_eudebug_private_data *data = d->data;
 	struct ufence_priv *priv = data->uf_priv;
 
-	if (e->flags & DRM_XE_EUDEBUG_EVENT_CREATE) {
+	if (e->flags & PRELIM_DRM_XE_EUDEBUG_EVENT_CREATE) {
 		char event_str[XE_EUDEBUG_EVENT_STRING_MAX_LEN];
 		bool found = false;
 
@@ -3818,10 +3818,10 @@ static void test_debug_data(int fd)
 	s = xe_eudebug_session_create(fd, debug_data_ufence_client, NULL, data);
 
 	xe_eudebug_debugger_add_trigger(s->debugger,
-					DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
+					PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA,
 					debug_data_op_trigger);
 	xe_eudebug_debugger_add_trigger(s->debugger,
-					DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
+					PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE,
 					debug_data_ufence_trigger);
 
 	xe_eudebug_session_run(s);
@@ -3847,8 +3847,8 @@ static void vm_destroy_before_queue_client(struct xe_eudebug_client *c)
 	struct drm_xe_engine_class_instance *hwe = NULL;
 	struct drm_xe_ext_set_property eq_ext = {
 		.base.name = DRM_XE_EXEC_QUEUE_EXTENSION_SET_PROPERTY,
-		.property = DRM_XE_EXEC_QUEUE_SET_PROPERTY_EUDEBUG,
-		.value = DRM_XE_EXEC_QUEUE_EUDEBUG_FLAG_ENABLE,
+		.property = PRELIM_DRM_XE_EXEC_QUEUE_SET_PROPERTY_EUDEBUG,
+		.value = PRELIM_DRM_XE_EXEC_QUEUE_EUDEBUG_FLAG_ENABLE,
 	};
 	struct drm_xe_exec_queue_create create = {
 		.width = 1,
@@ -3899,10 +3899,10 @@ static void test_vm_destroy_before_queue(int fd)
  */
 static void debug_data_in_syncobj_client(struct xe_eudebug_client *c)
 {
-	struct drm_xe_vm_bind_op_ext_debug_data op_ext = {
-		.base.name = XE_VM_BIND_OP_EXTENSIONS_DEBUG_DATA,
-		.flags = DRM_XE_VM_BIND_DEBUG_DATA_FLAG_PSEUDO,
-		.pseudopath = DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_MODULE_AREA,
+	struct prelim_drm_xe_vm_bind_op_ext_debug_data op_ext = {
+		.base.name = PRELIM_DRM_XE_VM_BIND_OP_EXTENSION_DEBUG_DATA,
+		.flags = PRELIM_DRM_XE_VM_BIND_DEBUG_DATA_FLAG_PSEUDO,
+		.pseudopath = PRELIM_DRM_XE_VM_BIND_DEBUG_DATA_PSEUDO_MODULE_AREA,
 		.addr = 0x100000,
 		.range = 0x1000,
 	};
@@ -3930,7 +3930,7 @@ static void debug_data_in_syncobj_client(struct xe_eudebug_client *c)
 	vm = xe_eudebug_client_vm_create(c, XE_EUDEBUG_VM_FLAGS, 0);
 
 	ret = ___xe_vm_bind(c->fd, vm, 0, 0, 0, 0, 0,
-			    DRM_XE_VM_BIND_OP_ADD_DEBUG_DATA, 0,
+			    PRELIM_DRM_XE_VM_BIND_OP_ADD_DEBUG_DATA, 0,
 			    syncs, 2, 0, 0, 0, to_user_pointer(&op_ext));
 	igt_assert_eq(ret, -EOPNOTSUPP);
 	igt_assert_eq_u64(*fence_data, 0);
@@ -3968,10 +3968,10 @@ static void test_basic_exec_queues_enable(int fd)
 	struct drm_xe_engine_class_instance *hwe;
 	struct drm_xe_ext_set_property eq_ext = {
 		.base.name = DRM_XE_EXEC_QUEUE_EXTENSION_SET_PROPERTY,
-		.property = DRM_XE_EXEC_QUEUE_SET_PROPERTY_EUDEBUG,
+		.property = PRELIM_DRM_XE_EXEC_QUEUE_SET_PROPERTY_EUDEBUG,
 		.value = 0,
 	};
-	const uint64_t success_value = DRM_XE_EXEC_QUEUE_EUDEBUG_FLAG_ENABLE;
+	const uint64_t success_value = PRELIM_DRM_XE_EXEC_QUEUE_EUDEBUG_FLAG_ENABLE;
 	const uint64_t ext = to_user_pointer(&eq_ext);
 	uint32_t vm_non_lr, vm_lr, vm_fault;
 

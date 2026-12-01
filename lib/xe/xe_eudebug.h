@@ -6,7 +6,7 @@
 #include <pthread.h>
 #include <stdint.h>
 #include <xe_drm.h>
-#include <xe_drm_eudebug.h>
+#include <xe_drm_prelim.h>
 
 #include "igt_core.h"
 #include "igt_list.h"
@@ -93,7 +93,7 @@ struct xe_eudebug_session;
 
 typedef void (*xe_eudebug_client_work_fn)(struct xe_eudebug_client *);
 typedef void (*xe_eudebug_trigger_fn)(struct xe_eudebug_debugger *,
-				      struct drm_xe_eudebug_event *);
+				      struct prelim_drm_xe_eudebug_event *);
 typedef void (*xe_eudebug_session_work_fn)(struct xe_eudebug_session *);
 
 struct xe_eudebug_session {
@@ -119,8 +119,8 @@ struct xe_eudebug_session {
 #define XE_EUDEBUG_VM_FLAGS \
 	(DRM_XE_VM_CREATE_FLAG_LR_MODE | DRM_XE_VM_CREATE_FLAG_FAULT_MODE)
 
-static inline struct drm_xe_eudebug_event *
-next_event(struct drm_xe_eudebug_event *e, struct xe_eudebug_event_log *l)
+static inline struct prelim_drm_xe_eudebug_event *
+next_event(struct prelim_drm_xe_eudebug_event *e, struct xe_eudebug_event_log *l)
 {
 	uint8_t *start;
 	uint8_t *end;
@@ -134,7 +134,7 @@ next_event(struct drm_xe_eudebug_event *e, struct xe_eudebug_event_log *l)
 		return NULL;
 
 	if (!e)
-		return (struct drm_xe_eudebug_event *)l->log;
+		return (struct prelim_drm_xe_eudebug_event *)l->log;
 
 	start = (uint8_t *)e;
 
@@ -153,7 +153,7 @@ next_event(struct drm_xe_eudebug_event *e, struct xe_eudebug_event_log *l)
 
 	igt_assert(end < l->log + l->head);
 
-	return (struct drm_xe_eudebug_event *)end;
+	return (struct prelim_drm_xe_eudebug_event *)end;
 }
 
 #define xe_eudebug_for_each_event(_e, _log)	\
@@ -197,21 +197,29 @@ xe_eudebug_event_log_fill_percent(struct xe_eudebug_event_log *l)
  */
 #define XE_EUDEBUG_DEFAULT_TIMEOUT_SEC		60ULL
 
-#define XE_EUDEBUG_FILTER_EVENT_NONE			BIT(DRM_XE_EUDEBUG_EVENT_NONE)
-#define XE_EUDEBUG_FILTER_EVENT_READ			BIT(DRM_XE_EUDEBUG_EVENT_READ)
-#define XE_EUDEBUG_FILTER_EVENT_VM			BIT(DRM_XE_EUDEBUG_EVENT_VM)
-#define XE_EUDEBUG_FILTER_EVENT_EXEC_QUEUE		BIT(DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE)
-#define XE_EUDEBUG_FILTER_EVENT_VM_BIND			BIT(DRM_XE_EUDEBUG_EVENT_VM_BIND)
-#define XE_EUDEBUG_FILTER_EVENT_VM_BIND_OP_DEBUG_DATA		BIT(DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA)
-#define XE_EUDEBUG_FILTER_EVENT_VM_BIND_UFENCE		BIT(DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE)
-#define XE_EUDEBUG_FILTER_EVENT_EU_ATTENTION		BIT(DRM_XE_EUDEBUG_EVENT_EU_ATTENTION)
-#define XE_EUDEBUG_FILTER_EVENT_PAGEFAULT		BIT(DRM_XE_EUDEBUG_EVENT_PAGEFAULT)
-#define XE_EUDEBUG_FILTER_ALL				GENMASK(DRM_XE_EUDEBUG_EVENT_PAGEFAULT, 0)
+#define XE_EUDEBUG_FILTER_EVENT_NONE			BIT(PRELIM_DRM_XE_EUDEBUG_EVENT_NONE)
+#define XE_EUDEBUG_FILTER_EVENT_READ			BIT(PRELIM_DRM_XE_EUDEBUG_EVENT_READ)
+#define XE_EUDEBUG_FILTER_EVENT_VM			BIT(PRELIM_DRM_XE_EUDEBUG_EVENT_VM)
+#define XE_EUDEBUG_FILTER_EVENT_EXEC_QUEUE		BIT(PRELIM_DRM_XE_EUDEBUG_EVENT_EXEC_QUEUE)
+#define XE_EUDEBUG_FILTER_EVENT_VM_BIND			BIT(PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND)
+#define XE_EUDEBUG_FILTER_EVENT_VM_BIND_OP_DEBUG_DATA		BIT(PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_OP_DEBUG_DATA)
+#define XE_EUDEBUG_FILTER_EVENT_VM_BIND_UFENCE		BIT(PRELIM_DRM_XE_EUDEBUG_EVENT_VM_BIND_UFENCE)
+#define XE_EUDEBUG_FILTER_EVENT_EU_ATTENTION		BIT(PRELIM_DRM_XE_EUDEBUG_EVENT_EU_ATTENTION)
+#define XE_EUDEBUG_FILTER_EVENT_PAGEFAULT		BIT(PRELIM_DRM_XE_EUDEBUG_EVENT_PAGEFAULT)
+#define XE_EUDEBUG_FILTER_ALL				(XE_EUDEBUG_FILTER_EVENT_NONE | \
+							 XE_EUDEBUG_FILTER_EVENT_READ | \
+							 XE_EUDEBUG_FILTER_EVENT_VM | \
+							 XE_EUDEBUG_FILTER_EVENT_EXEC_QUEUE | \
+							 XE_EUDEBUG_FILTER_EVENT_VM_BIND | \
+							 XE_EUDEBUG_FILTER_EVENT_VM_BIND_OP_DEBUG_DATA | \
+							 XE_EUDEBUG_FILTER_EVENT_VM_BIND_UFENCE | \
+							 XE_EUDEBUG_FILTER_EVENT_EU_ATTENTION | \
+							 XE_EUDEBUG_FILTER_EVENT_PAGEFAULT)
 #define XE_EUDEBUG_EVENT_IS_FILTERED(_e, _f)		((1UL << (_e)) & (_f))
 
 int xe_eudebug_fd_for_pid(pid_t pid);
-const char *xe_eudebug_event_to_str(struct drm_xe_eudebug_event *e, char *buf, size_t len);
-struct drm_xe_eudebug_event *
+const char *xe_eudebug_event_to_str(struct prelim_drm_xe_eudebug_event *e, char *buf, size_t len);
+struct prelim_drm_xe_eudebug_event *
 xe_eudebug_event_log_find_seqno(struct xe_eudebug_event_log *l, uint64_t seqno);
 struct xe_eudebug_event_log *
 xe_eudebug_event_log_create(const char *name, unsigned int max_size);
@@ -220,7 +228,7 @@ void xe_eudebug_event_log_reset(struct xe_eudebug_event_log *l);
 void xe_eudebug_event_log_print(struct xe_eudebug_event_log *l, bool debug);
 void xe_eudebug_event_log_compare(struct xe_eudebug_event_log *c, struct xe_eudebug_event_log *d,
 				  uint32_t filter);
-void xe_eudebug_event_log_write(struct xe_eudebug_event_log *l, struct drm_xe_eudebug_event *e);
+void xe_eudebug_event_log_write(struct xe_eudebug_event_log *l, struct prelim_drm_xe_eudebug_event *e);
 void xe_eudebug_event_log_match_opposite(struct xe_eudebug_event_log *l, uint32_t filter);
 
 bool xe_eudebug_debugger_available(int fd);
@@ -278,9 +286,9 @@ void xe_eudebug_client_vm_bind_op_event(struct xe_eudebug_client *c, uint32_t ev
 void xe_eudebug_client_vm_bind_ufence_event(struct xe_eudebug_client *c, uint32_t event_flags,
 					    uint64_t ref_seqno);
 void xe_eudebug_ack_ufence(int debugfd,
-			   const struct drm_xe_eudebug_event_vm_bind_ufence *f);
+			   const struct prelim_drm_xe_eudebug_event_vm_bind_ufence *f);
 void xe_eudebug_ack_ufence_trigger(struct xe_eudebug_debugger *d,
-				   struct drm_xe_eudebug_event *e);
+				   struct prelim_drm_xe_eudebug_event *e);
 
 void xe_eudebug_client_vm_bind_debug_data_add(struct xe_eudebug_client *c, uint32_t vm,
 					      uint32_t offset, uint64_t addr, uint64_t range,
