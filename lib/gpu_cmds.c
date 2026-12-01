@@ -1069,6 +1069,7 @@ static uint32_t calculate_state_compute_mode_exceptions(struct gpgpu_shader *shd
 	static const uint32_t STATE_COMPUTE_MODE_ENABLE_BREAKPOINTS = BIT(14);
 	static const uint32_t STATE_COMPUTE_MODE_ENABLE_MEMORY_EXCEPTION = BIT(13);
 	static const uint32_t STATE_COMPUTE_MODE_ENABLE_PAGE_FAULT_EXCEPTION = BIT(9);
+	static const uint32_t STATE_COMPUTE_MODE_ENABLE_OOB = BIT(7);
 	uint32_t exceptions = 0xffff0000;
 
 	if (shdr->exception_config & SHADER_EXCEPTION_BREAKPOINT)
@@ -1080,6 +1081,8 @@ static uint32_t calculate_state_compute_mode_exceptions(struct gpgpu_shader *shd
 			       STATE_COMPUTE_MODE_ENABLE_PAGE_FAULT_EXCEPTION);
 	if (shdr->exception_config & SHADER_MEMORY_EXCEPTION)
 		exceptions |= STATE_COMPUTE_MODE_ENABLE_MEMORY_EXCEPTION;
+	if (shdr->exception_config & SHADER_EXCEPTION_OOB)
+		exceptions |= STATE_COMPUTE_MODE_ENABLE_OOB;
 
 	return exceptions;
 }
